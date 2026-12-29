@@ -18,7 +18,7 @@ use band_core::{
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
+    endpoint::{Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio::{
@@ -103,12 +103,13 @@ pub async fn run(home: Home, members: Members) -> Result<()> {
     });
     let peers = daemon.members.iter().filter(|member| member.id != id);
     let cycle = GOSSIP_INTERVAL.mul_f64(daemon.members.iter().len() as f64 - 1.0);
-    let gossip: JoinSet<()> = peers
+    let mut gossip: JoinSet<()> = peers
         .map(|&peer| daemon.clone().gossip(peer, cycle))
         .collect();
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
         never = daemon.serve_local(socket) => never,
+        Some(_) = gossip.join_next() => Err(anyhow!("gossip with a peer stopped")),
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         _ = terminate.recv() => Ok(()),
     };
@@ -257,13 +258,21 @@ impl Daemon {
         let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
 
         while let Some(incoming) = self.endpoint.accept().await {
-            // When this many are connecting, someone is flooding this host. A
-            // caller must then show that it owns its address before it takes
-            // up memory, which costs an honest one a round trip.
-            if slots.available_permits() <= MAX_HANDSHAKES / 2 && !incoming.remote_addr_validated()
-            {
-                drop(incoming.retry());
-                continue;
+            let from = incoming.remote_addr();
+
+            // This many at once is a flood. Then only members may connect. They
+            // call from the address they listen on, and because an address can
+            // be forged, they must first show that they get what is sent there.
+            if slots.available_permits() <= MAX_HANDSHAKES / 2 {
+                if !self.is_member_address(&from) {
+                    incoming.ignore();
+                    continue;
+                }
+
+                if !incoming.remote_addr_validated() {
+                    drop(incoming.retry());
+                    continue;
+                }
             }
 
             let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -274,7 +283,6 @@ impl Daemon {
 
             let daemon = self.clone();
             tokio::spawn(async move {
-                let from = incoming.remote_addr();
                 let result = async {
                     let connected =
                         in_time("connecting", REPLY_TIMEOUT, async { Ok(incoming.await?) });
@@ -288,6 +296,12 @@ impl Daemon {
                 }
             });
         }
+    }
+
+    fn is_member_address(&self, address: &IncomingAddr) -> bool {
+        self.members
+            .iter()
+            .any(|member| matches!(address, IncomingAddr::Ip(ip) if *ip == member.address))
     }
 
     async fn answer(&self, connection: Connection) -> Result<()> {

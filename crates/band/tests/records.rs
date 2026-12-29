@@ -226,6 +226,11 @@ fn a_stalled_disk_holds_up_nothing_but_publishing() {
         exit.map(|exit| assert!(!exit.success()))
     });
 
+    assert_eq!(
+        hosts[0].record_of(&hosts[0]),
+        "-",
+        "shown before it was saved"
+    );
     hosts[1].publish("news");
     hosts[0].eventually_knows(&hosts[1], "1 news");
     let ping = hosts[1].ask("ping", &[]);
