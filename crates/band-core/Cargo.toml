@@ -1,0 +1,10 @@
+[package]
+name = "band-core"
+description = "Protocol core for band: state machines with no I/O"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

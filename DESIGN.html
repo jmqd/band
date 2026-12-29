@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Band · Principles &amp; Design</title>
+<style>
+  /* Palette, type and spacing follow jm.dev. Nothing is loaded from the network:
+     Source Serif 4 and DM Mono are used when installed, Georgia and the system
+     monospace otherwise. */
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfaf7; --fg: #1a1a1a; --ink: #333; --muted: #6b6a64; --faint: #8f8d85;
+    --rule: #d4d3cb; --rule-strong: #c0bdad; --surface: #f2f0ea;
+    --serif: "Source Serif 4", "Source Serif Pro", georgia, serif;
+    --mono: "DM Mono", ui-monospace, "SF Mono", menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161513; --fg: #e6e3dc; --ink: #cfccc4; --muted: #a5a299; --faint: #7d7a72;
+      --rule: #3a3833; --rule-strong: #5c5950; --surface: #211f1c;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { font-family: var(--serif); color: var(--fg); background: var(--bg); text-align: justify; }
+  body { margin: 0; }
+
+  a, a:visited {
+    color: inherit; text-decoration: underline; text-decoration-color: var(--rule-strong);
+    text-decoration-thickness: 1px; text-underline-offset: 0.18em;
+    transition: text-decoration-color 0.15s;
+  }
+  a:hover { text-decoration-color: currentcolor; }
+
+  .site-header {
+    display: flex; flex-flow: wrap; justify-content: space-between; align-items: baseline;
+    gap: 0.5rem 1.5rem; max-width: 48rem; margin: 0 auto 1.5rem; padding: 1.5rem 20px;
+    border-bottom: 1px solid var(--rule); text-align: left;
+  }
+  .site-id { display: flex; flex-direction: column; gap: 0.25rem; }
+  .wordmark, .wordmark:visited { font-size: 1.8rem; text-decoration: none; }
+  .site-header .meta { font-family: var(--mono); font-size: 0.8rem; color: var(--faint); }
+  .site-header nav { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; font-family: var(--mono); }
+  .site-header nav a { text-underline-offset: 0.5em; }
+
+  .post { max-width: 40em; padding: 0 20px; margin: 1em auto 4em; font-size: 1.2em; }
+  .masthead { text-align: center; }
+  .title { font-size: 3em; font-weight: 400; line-height: 1.15; margin: 0; }
+  .post .post-meta { font-family: var(--mono); font-size: 0.75em; color: var(--muted); margin: 0.5em 0 0; hyphens: manual; }
+
+  h2 {
+    font-size: 1.7em; font-weight: 400; font-variant: small-caps; text-align: center;
+    width: 80%; margin: 1em auto 0; border-top: 1px solid var(--muted); padding: 0.8em 0 1em;
+  }
+  h4 { font-size: 1.1em; font-weight: 700; text-align: left; margin: 1.4em 0 0.1em; padding: 0.2em 0; }
+  h2 + h4 { margin-top: 0; }
+
+  .post p {
+    line-height: 1.6em; letter-spacing: 0.02em; margin: 0.5em 0 0;
+    hyphens: auto; overflow-wrap: break-word;
+  }
+  section > p + p { margin-top: 0; text-indent: 1.5em; }
+  .post p.formula { text-align: center; text-indent: 0; margin: 0.6em 0; hyphens: none; }
+  .post p.formula code { white-space: nowrap; }
+  .post p.formula + p, .post ul + p, .post ol + p, .post table + p { text-indent: 0; }
+
+  .post ul, .post ol {
+    --rail-gap: 1.4em; list-style: none; text-align: left;
+    margin: 0.8em 0 1em 0.5em; padding-left: var(--rail-gap); border-left: 1px solid var(--rule);
+  }
+  .post li { position: relative; line-height: 1.6em; letter-spacing: 0.02em; margin: 0.5em 0 0; }
+  .post li:first-child { margin-top: 0; }
+  .post ul > li::before {
+    content: ""; position: absolute; left: calc(-1 * var(--rail-gap) - 4px); top: calc(0.8em - 3.5px);
+    width: 7px; height: 7px; border-radius: 1px; background: var(--fg); outline: 3px solid var(--bg);
+  }
+  .post ol { counter-reset: step; }
+  .post ol > li { counter-increment: step; }
+  .post ol > li::before {
+    content: counter(step); position: absolute; left: -2.944em; top: 0.3em;
+    width: 2em; text-align: center; font-family: var(--mono); font-size: 0.72em; line-height: 1.5;
+    color: var(--muted); background: var(--bg);
+  }
+
+  code {
+    font-family: var(--mono); font-size: 0.82em; background: var(--surface);
+    padding: 0.08em 0.3em; border-radius: 2px; letter-spacing: 0; hyphens: none;
+  }
+  var { font-style: italic; }
+
+  table { border-collapse: collapse; width: 100%; margin: 0.9em 0 1em; font-size: 0.88em; text-align: left; }
+  td, th { border: 1px solid var(--rule); padding: 0.45rem 0.6rem; vertical-align: top; line-height: 1.45; }
+  th { font-family: var(--mono); font-weight: 400; font-size: 0.82em; color: var(--muted); }
+  tbody tr:nth-child(odd) { background: var(--surface); }
+  td.n { font-family: var(--mono); font-size: 0.85em; color: var(--muted); text-align: center; }
+  td.name { white-space: nowrap; }
+
+  hr.eot {
+    overflow: visible; padding: 0; border: none; border-top: medium double var(--ink);
+    color: var(--ink); text-align: center; margin: 2.4em 0 0;
+  }
+  hr.eot::after {
+    content: "\2404"; display: inline-block; position: relative; top: -0.7em;
+    font-size: 2.6em; padding: 0 0.32em; background: var(--bg);
+  }
+
+  @media only screen and (max-width: 750px) {
+    .post { max-width: 100%; }
+    .title { font-size: 2em; }
+    .post table { display: block; overflow-x: auto; }
+    td.name { white-space: normal; }
+  }
+
+  @page { size: A4; margin: 12mm 17mm 12mm; }
+  @media print {
+    :root {
+      color-scheme: light;
+      --bg: #fff; --fg: #1a1a1a; --ink: #333; --muted: #6b6a64; --faint: #8f8d85;
+      --rule: #d4d3cb; --rule-strong: #c0bdad; --surface: #f2f0ea;
+    }
+    html { font-size: 7.8pt; }
+    .site-header { display: none; }
+    .post { max-width: none; margin: 0; padding: 0; }
+    .title { font-size: 2em; }
+    h2 { margin-top: 0.5em; padding: 0.45em 0 0.45em; break-after: avoid; }
+    h4 { margin-top: 0.6em; padding: 0.1em 0; break-after: avoid; }
+    .post p, .post li { line-height: 1.45em; }
+    .post li { margin-top: 0.3em; }
+    .post ul, .post ol { margin: 0.5em 0 0.6em 0.5em; }
+    table { margin: 0.5em 0 0.6em; }
+    td, th { padding: 0.3rem 0.5rem; line-height: 1.35; }
+    tr, li, .formula { break-inside: avoid; }
+    a, a:visited { text-decoration: none; }
+    tbody tr:nth-child(odd) { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    hr.eot { margin-top: 1.3em; }
+    hr.eot::after { font-size: 2.2em; }
+  }
+</style>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="site-id">
+    <a class="wordmark" href="#top">band</a>
+    <span class="meta">band · band-core</span>
+  </div>
+  <nav>
+    <a href="#background">background</a>
+    <a href="#problem">problem</a>
+    <a href="#principles">principles</a>
+    <a href="#approach">approach</a>
+    <a href="#sequencing">sequencing</a>
+  </nav>
+</header>
+
+<article class="post">
+
+<div class="masthead">
+  <h1 class="title">Principles &amp; Design</h1>
+  <p class="post-meta">band · draft of 29 December 2026 · only step 1, ping, is built</p>
+</div>
+
+<section id="background">
+<h2>Background</h2>
+
+<p>Band is a set of Rust daemons and tools that run services across a group of hosts without a control plane. A Nix configuration declares what should run, and the hosts settle among themselves who runs it. They find each other, pass signed facts about themselves from host to host (gossip), and take work by claiming it. In short, Band is an anti-Kubernetes.</p>
+
+<p>None of the main parts is new. The lock service follows <a href="https://static.usenix.org/events/osdi06/tech/full_papers/burrows/burrows.pdf">Chubby</a>, Google’s lock service. The semaphore, kept in one document that can be updated only if nobody else has changed it, follows <a href="https://github.com/hashicorp/consul/blob/main/api/semaphore.go">Consul</a>. The leaderless gossip follows <a href="https://www.cs.cornell.edu/home/rvr/papers/flowgossip.pdf">Scuttlebutt reconciliation</a>. The connections use <a href="https://docs.iroh.computer/what-is-iroh">iroh</a>, a Rust library that dials a host by its public key. Band combines them and leaves out the component that decides for everyone.</p>
+
+<p>A band is a group bound together, with no one above it. The repository is a Cargo workspace with two crates: <code>band</code>, the binary, and <code>band-core</code>, the protocol core.</p>
+</section>
+
+<section id="problem">
+<h2>Problem</h2>
+
+<p>A Kubernetes-style system routes its decisions through a control plane: a store holds the desired state, a scheduler assigns the work, and controllers push the fleet toward the plan. That control plane must itself be run, secured and kept available. For a fleet already described in Nix, it also duplicates the configuration.</p>
+
+<p>Band has to offer the same capabilities without a control plane: run several copies of a service, replace the copies on a failed host, spread them across regions, and route traffic to them. The bet is that this changes only the implementation and gives up nothing. Band must meet these requirements:</p>
+
+<ul>
+  <li>Hosts organize themselves by claiming work. A <strong>semaphore</strong> lets a limited number of hosts hold a claim, a <strong>lock</strong> lets one, and a <strong>lease</strong> also expires when its holder goes silent. There is no coordinator, and no reconciler that pushes the fleet toward a plan.</li>
+  <li>The primitives are few: a member registry, a lock in the manner of Chubby, a semaphore, leases, and a simple key-value store.</li>
+  <li>Daemons, and the services they run, connect through one dependency: iroh.</li>
+  <li>Hosts register under their own keys and sign what they say, with the strongest post-quantum schemes, which are built to resist quantum computers.</li>
+  <li>Band is used directly from Nix. Later it also scales itself: a slot that nobody claims becomes the signal to add a host.</li>
+  <li>Every primitive, abstraction and layer has a simple reason to exist: a required guarantee is impossible without it.</li>
+</ul>
+
+<p>The hard part is mutual exclusion. With gossip, hosts come to agree over time, which is enough for “who is here” and “about how many”. Gossip cannot promise “at most one”. When the network splits, neither side can tell whether the other is dead or only unreachable, so both may claim the same work. A majority vote can promise it: any two majorities share a voter, and that voter will not approve two conflicting claims.</p>
+
+<p>Band therefore runs two planes on one transport: leaderless gossip for what may be approximately right, and one small consensus core for what must be exactly right. The core needs a majority of its voters running, but it is not a scheduler. It refuses a claim that would break a limit, and never chooses which host runs what.</p>
+
+<p>Two things are outside the design today: admitted hosts that lie, and re-planning placement across the whole fleet, which needs a way for hosts to swap leases.</p>
+</section>
+
+<section id="principles">
+<h2>Principles</h2>
+
+<ol>
+  <li><strong>No coordinator.</strong> All work is declared as named slots, and hosts take slots for themselves. Three replicas of <code>api</code> are three holders of a lease named <code>api</code> with a limit of three. The only loop runs on each host: try, hold, renew, and stop the work if the claim is lost.</li>
+  <li><strong>Guarantee before mechanism.</strong> Write down the state, the steps and the invariant (what must always be true) before choosing how to build anything. Include a mechanism only when a required guarantee is impossible without it.</li>
+  <li><strong>Only lease expiry may rest on time.</strong> No other safety argument may depend on clocks, timeouts or failure detection, and every use of expiry is labelled.</li>
+  <li><strong>Layers meet at stated guarantees.</strong> A layer relies only on what the layer below promises, never on how it happens to behave.</li>
+  <li><strong>Enforce each rule at the smallest scope that contains it.</strong> A host enforces a rule about itself, and a region’s voters enforce a rule about that region. Only a global rule needs the global quorum, and an approximate rule needs none.</li>
+  <li><strong>Static in Nix, dynamic in the mesh.</strong> Nix declares the list of members, the root key, the slots, their limits and the voters. The hosts discover who holds what at this moment.</li>
+  <li><strong>Sign what is relayed.</strong> A fact that arrives through other hosts carries its author’s signature. A shared-key code (a MAC) would not do, because whoever can check one can also forge one. A direct connection is authenticated once, when it opens. A host’s role comes from a certificate signed by the root, never from what the host says about itself.</li>
+  <li><strong>Expect to replace the cryptography.</strong> Use the strongest post-quantum schemes available, and tag every key and signature with its algorithm from the first commit.</li>
+  <li><strong>The protocol core does no I/O.</strong> <code>band-core</code> holds state machines with no sockets, clocks or threads. Each protocol can then be specified, simulated deterministically, and only then connected to the network.</li>
+</ol>
+</section>
+
+<section id="approach">
+<h2>Approach</h2>
+
+<h4>One service, one failure</h4>
+<p>Suppose Nix declares a slot <code>api</code> with a limit of three, and five hosts can run it. Each host bids for the slot after a short wait, and the wait differs from host to host. The first three to bid are recorded as holders by a majority of the voters, and each starts <code>api</code>. The other two find the slot full and start nothing.</p>
+<p>Then one holder loses power and stops renewing its lease. A waiting host sees no renewal for the full lease period, so it asks the voters to replace the silent holder with itself. If both waiting hosts ask at once, only one succeeds, and the slot never has more than three holders. If the silent host was only cut off from the network, its own timer tells it to stop <code>api</code> before its place can be taken. No host assigned work to another.</p>
+
+<h4>Model</h4>
+<p>Admitted hosts follow the protocol, may crash and restart, and keep their disks. The network is hostile and may lose or delay messages without limit. Clocks are not synchronized, but a host’s timer runs within a fraction ρ of real time: ρ = 0.01 means at most 1% fast or slow. Progress is promised only while a majority of voters can be reached and responds in time.</p>
+<p>The <strong>root</strong> is a signing key that can stay offline. It certifies the members, their roles and their regions, and it names the voters.</p>
+
+<h4>Six mechanisms</h4>
+<table>
+  <thead>
+    <tr><th></th><th>mechanism</th><th>guarantee</th></tr>
+  </thead>
+  <tbody>
+    <tr><td class="n">1</td><td class="name">Authenticated channel</td><td>A direct connection reaches the holder of a known key.</td></tr>
+    <tr><td class="n">2</td><td class="name">Signed statement</td><td>A relayed or stored fact was written by its author.</td></tr>
+    <tr><td class="n">3</td><td class="name">Admission</td><td>The author is a member, with its role fixed by a certificate from the root.</td></tr>
+    <tr><td class="n">4</td><td class="name">Monotone store</td><td>For each author, the record with the highest sequence number wins. Altered records are always rejected, and hosts reach the same state once they can talk. A host never knows that its copy is the latest.</td></tr>
+    <tr><td class="n">5</td><td class="name">Failure detector</td><td>A local guess about who is alive. It says when to try, never whether it is safe.</td></tr>
+    <tr><td class="n">6</td><td class="name">Compare-and-swap register</td><td>One value with a version number. A write succeeds only if the value has not changed since it was read, so updates form one chain. This is safe because majorities overlap and voters save to disk. It makes progress only while a majority responds in time.</td></tr>
+  </tbody>
+</table>
+
+<p>Mechanisms 4 and 5 are the gossip plane, and 6 is the consensus plane. Everything else is built from these six.</p>
+<p>On the gossip plane, the monotone store holds the <strong>registry</strong> of members, the key-value store, the service records and the <strong>soft claims</strong>. A soft claim needs no quorum and gives “about N”; while the network is split, it can go over. Each host’s own record carries a heartbeat, which feeds every other host’s failure detector.</p>
+<p>On the consensus plane, each <strong>lock</strong> or <strong>semaphore</strong> is a register value: a limit and a set of holders. Hosts change it only by a compare-and-swap that keeps the holders within the limit, and a holder leaves only on purpose. A <strong>lease</strong> is a semaphore whose holders also expire when they go silent. A <strong>fencing token</strong> is the register’s version number.</p>
+<p>The register keeps one current value, not a log of past ones. Its voters are a small set that stays fixed until the root signs a new one; each such period is an epoch. A voter that loses its disk returns as a new voter.</p>
+<p>Crashes alone would not require signatures, but a hostile network does: without them, a relay could forge a registry entry. Signatures also let the root key stay offline.</p>
+
+<h4>Claims</h4>
+<p>Each slot has one claim document, which holds its limit and constraints. Hosts take turns to bid by <strong>rank</strong>: each host hashes its ID with the slot’s name, and the results put all the hosts in one order that everyone can compute (a rendezvous hash). A host waits in proportion to its rank before it bids. The first in rank should usually win uncontested, and if bids compete, the register decides. A slot that stays unclaimed is the alarm, and later the signal to add a host.</p>
+
+<h4>Holding and acting</h4>
+<p>Holding a claim does not by itself make it safe to act. A host can pause, lose its claim, wake up, and write to storage as if it still held it.</p>
+<p><strong>Fencing</strong> limits this without a clock, if the claim has a single holder and the resource can check tokens. Each write carries the holder’s token, and the resource rejects any token lower than the highest it has accepted. The old holder can still write until the resource accepts the new holder’s first write, but never after that.</p>
+<p>Everywhere else, safety rests on <strong>expiry</strong>: the old holder must stop before a new one can take its place. The holder acts for <var>D</var><sub>h</sub> on its own timer, counted from when it sent its last accepted renewal. A contender evicts it after <var>D</var> on the contender’s timer, counted from when it first saw that renewal. If the holder needs at most σ to stop, it stops in time when</p>
+<p class="formula"><var>D</var><sub>h</sub> ≤ <var>D</var> (1 − ρ) / (1 + ρ) − σ.</p>
+<p>For example, if <var>D</var> is 30 s, timers are within 1%, and stopping takes at most 2 s, the holder may act for about 27.4 s. A holder that stalls can still act too late, so each use of expiry is labelled timing-dependent and gets a watchdog.</p>
+
+<h4>Placement</h4>
+<p>No scheduler packs work onto hosts. Placement follows from how hosts claim:</p>
+<ul>
+  <li><strong>Fit is a rule.</strong> A host reserves its own capacity, with a claim local to itself, before it bids.</li>
+  <li><strong>Preference is a delay.</strong> A host that fits better bids sooner.</li>
+  <li><strong>Spread is a count for each scope,</strong> such as a region. Three in Asia and three in North America are two regional leases, <code>asia:3</code> and <code>northamerica:3</code>. The root certifies each host’s region, which decides where it may bid.</li>
+</ul>
+<p>Three obligations keep this sound:</p>
+<ul>
+  <li>A host takes every claim a unit of work needs, or releases them all.</li>
+  <li>Constraints that must hold together live in one document, so one compare-and-swap checks them all.</li>
+  <li>A move made only for preference must lower a quantity that cannot fall forever, so that moves come to an end.</li>
+</ul>
+
+<h4>Transport</h4>
+<p>iroh is the only transport. It sits behind a trait, so a simulator can stand in for it. Hosts are dialed by key, not by IP address, and iroh finds the path: directly over UDP, or through a relay. A service written in Rust links iroh directly. Unmodified software goes through a forwarder that maps TCP and Unix sockets onto iroh streams.</p>
+
+<h4>Identity</h4>
+<p>Each host has three keys:</p>
+<ul>
+  <li><strong>The identity key</strong> says who the host is: the host’s ID is the hash of its public half. It uses SLH-DSA, a post-quantum signature scheme, at the highest security category.</li>
+  <li><strong>The working key</strong> does the routine signing, because SLH-DSA signatures are slow to make and large, at about 30 KB or more each. It is short-lived, and the identity key certifies it.</li>
+  <li><strong>The Ed25519 key</strong> is the name iroh gives an endpoint. Band uses it to route, not to prove who a host is.</li>
+</ul>
+<p>When a connection opens, the host proves who it is by signing a value unique to that session (the TLS exporter value) with its working key. This needs no fork of iroh. iroh <a href="https://www.iroh.computer/blog/iroh-1-7-0">plans its own post-quantum identity</a> for version 2.0, which may replace this step.</p>
+<p>Both ends must use SECP384R1MLKEM1024 to exchange keys. It combines a classical scheme with a post-quantum one at the highest security category. Heartbeats cost less than signatures: each extends a hash chain by 32 bytes.</p>
+
+<h4>Nix</h4>
+<p>A NixOS module declares the slots. When a host gains a claim, it starts the slot’s systemd unit; when it loses the claim, it stops the unit. A semaphore will also wrap a one-off command, for example to let one host reboot at a time:</p>
+<p class="formula"><code>band sem --name reboot --max 1 -- systemctl reboot</code></p>
+</section>
+
+<section id="sequencing">
+<h2>Implementation Sequencing</h2>
+
+<p>Each step is useful by itself, and the next one builds on it. The store, the register and the semaphore with expiry each need a specification in TLA+, which a machine can check, before they are built.</p>
+
+<ol>
+  <li><strong>Ping:</strong> a host dials every member by key and gets a pong from each, and only listed members are answered. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
+  <li><strong>Signed record:</strong> a host can write and verify a statement about itself, with the algorithm tagged.</li>
+  <li><strong>Admission:</strong> the root certifies members, and only a member’s records count.</li>
+  <li><strong>Sync:</strong> two hosts compare the highest sequence number each holds per author and send what the other lacks.</li>
+  <li><strong>Liveness:</strong> each record carries a heartbeat, and each host runs a failure detector. Steps 1 to 5 yield the live member view.</li>
+  <li><strong>Watch:</strong> other programs on the host can follow changes through a local socket API.</li>
+  <li><strong>Rank and soft claims:</strong> hosts can run about N copies of a service without a quorum.</li>
+  <li><strong>The register:</strong> first with a single voter behind a trait, then replicated.</li>
+  <li><strong>Leases, locks and semaphores:</strong> hosts can enforce exact limits.</li>
+  <li><strong>Claims bound to systemd units:</strong> a claim starts and stops a service, and the Nix module declares the slots.</li>
+  <li><strong>Service routing:</strong> service records and the forwarder.</li>
+</ol>
+
+<p>Later: blob transfer, adding hosts automatically, and a replicated log if one is needed. Lease swapping is far future.</p>
+
+<h4>Open questions</h4>
+<ul>
+  <li><strong>When does a one-off command release its claim?</strong> <code>systemctl reboot</code> returns before the host goes down, so releasing when the command exits would let two hosts reboot at once. Releasing by expiry recovers by itself, but a slow boot lets a second host go down, and a bad update keeps spreading. Releasing once the host is back up is safe, and a host that never returns stops the rollout until someone clears its claim. Working answer: release on exit by default, and once the host is back up for reboots, as <a href="https://coreos.github.io/zincati/development/fleetlock/protocol/">FleetLock</a> does.</li>
+  <li><strong>Can everything reach security category 5, the highest?</strong> The identity key and the key exchange already do. The working key can use <a href="https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf">ML-DSA-87</a>, whose signatures are 4,627 bytes. Four gaps remain. Hosts prefer AES-256 for traffic but cannot require it, because iroh 1.7 and rustls 0.23 insist that AES-128 (category 1) is also offered. A <a href="https://github.com/rustls/rustls/pull/3559">proposed rustls change</a> removes that rule. A 32-byte hash resists forgery at that level but not collisions, which need 64 bytes. iroh’s Ed25519 key is not post-quantum, so it must never be the only proof of identity. Any relay must accept the same key exchange.</li>
+  <li><strong>How do rank and fit combine into one wait?</strong> Rank alone spreads work evenly but ignores how full a host is. Fit alone favours the best host, but similar hosts bid at the same moment and crowd onto the same machine. Working answer: fit sets a coarse wait in a few steps, and rank orders the hosts within a step. The cost is a longer wait when the best hosts are down.</li>
+  <li><strong>Is there one voter set, or one for each region?</strong> One set is simpler to run, but a region cut off from the majority can claim nothing, and every claim crosses regions. A set for each region keeps regional claims fast and working, but needs at least three voters in each region to survive the loss of one. Principle 5 assumes regional sets.</li>
+  <li><strong>How is a claim with several holders fenced?</strong> One highest token cannot work, because it rejects holders that joined earlier. Splitting the slot into numbered seats, each with one holder and its own token, would work, but the resource must then track a token for each seat. Until this is settled, such claims rest on expiry alone.</li>
+  <li><strong>Where do the missing steps go?</strong> No step yet covers proving identity with the working key when a connection opens, placement, or the <code>band sem</code> command.</li>
+  <li><strong>How does the voter set change?</strong> For now it is fixed for each root-signed epoch.</li>
+  <li><strong>Who proposes to the register?</strong> Working answer: any host asks, and a voter makes the compare-and-swap.</li>
+  <li><strong>Which protocol implements the register?</strong> Either <a href="https://arxiv.org/abs/1802.07000">CASPaxos</a>-style Paxos, which should have the smaller proof, or <a href="https://raft.github.io/raft.pdf">Raft</a>.</li>
+</ul>
+</section>
+
+<hr class="eot">
+
+</article>
+
+</body>
+</html>
