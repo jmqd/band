@@ -1,11 +1,11 @@
 #!/bin/sh
 # Runs every check on band, or only the ones named. Changes no tracked file.
 #
-# The container tests make their own Docker networks and containers and remove
-# them again. The image, named band-e2e, stays. BAND_CHAOS_SEED and
-# BAND_CHAOS_STEPS repeat or lengthen the random one.
+# The container tests make Docker networks and containers named band-e2e, and
+# remove them again, along with any that an interrupted run left. The image
+# stays. BAND_CHAOS_SEED and BAND_CHAOS_STEPS repeat or lengthen the random one.
 #
-# `nix develop` provides Lean and cargo-fuzz. Kani comes from
+# `nix develop` provides every tool but Docker, Rust and Kani. Kani comes from
 # `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
 
 set -u
@@ -22,7 +22,7 @@ Usage: ${0##*/} [CHECK...]
   kani   proofs about the record and registry code
   lean   proofs about a model of a whole band
   fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
-  e2e    containers on a hostile network and a failing disk; needs Docker
+  e2e    containers on a hostile network, and power cuts; needs Docker
 
 With no CHECK, runs them all in this order. One more takes half an hour and
 runs only by name:
@@ -65,6 +65,8 @@ lean() {
 
 fuzz() {
 	need_cmd cargo-fuzz
+	ensure cargo metadata --locked --format-version 1 \
+		--manifest-path fuzz/Cargo.toml >/dev/null
 	ensure cargo "+$NIGHTLY" fuzz run --fuzz-dir fuzz exchange -- \
 		-max_total_time="$FUZZ_SECONDS" -max_len=20000 -len_control=0
 }
@@ -72,16 +74,21 @@ fuzz() {
 e2e() {
 	need_cmd docker
 	docker version >/dev/null 2>&1 || err "Docker is not running"
+	docker ps --all --quiet --filter ancestor=band-e2e |
+		xargs docker rm --force >/dev/null 2>&1
+	docker network ls --quiet --filter name=band-e2e- |
+		xargs docker network rm >/dev/null 2>&1
 	ensure docker build --quiet --tag band-e2e --file e2e/Dockerfile . >/dev/null
 	ensure cargo test --locked --package band --test containers -- \
 		--ignored --nocapture
 }
 
-# Kani and not `cargo test` runs the proofs, so breaking those shows nothing.
+# `cargo test` runs neither the Kani proofs nor the power cuts, which are what
+# notices a directory that is not flushed.
 mutants() {
 	need_cmd cargo-mutants
 	ensure cargo mutants --workspace --test-workspace=true --jobs 3 \
-		--exclude-re 'proofs::|Record::unsigned' --output target
+		--exclude-re 'proofs::|Record::unsigned|flush_directory' --output target
 }
 
 main() {

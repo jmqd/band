@@ -1,4 +1,5 @@
-# The band binary, plus the tools that tests use to break its network and disk.
+# The band binary, plus the tools that tests use to break its network and cut
+# its power.
 FROM rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
