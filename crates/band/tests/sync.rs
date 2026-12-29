@@ -1,0 +1,180 @@
+//! The exchange between two hosts, over an in-memory pipe that can be narrow,
+//! cut short, or in the hands of someone hostile.
+
+use std::{
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
+
+use anyhow::Result;
+use band::sync::{exchange, lock};
+use band_core::{Record, Registry, SigningKey};
+use proptest::{collection::vec, prelude::*, sample::select};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
+
+static KEYS: LazyLock<[SigningKey; 4]> =
+    LazyLock::new(|| std::array::from_fn(|n| SigningKey::from_seed(&[n as u8; 32])));
+
+static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
+    KEYS.iter()
+        .flat_map(|key| {
+            (1..=3).map(|seq| {
+                key.sign(seq, &[b'x'; 300])
+                    .expect("the value is short enough")
+            })
+        })
+        .collect()
+});
+
+fn registry() -> impl Strategy<Value = Registry> {
+    vec(select(&RECORDS[..]), 0..8).prop_map(|records| holding(&records))
+}
+
+fn holding(records: &[Record]) -> Registry {
+    let mut registry = Registry::new(KEYS.iter().map(SigningKey::id));
+    records
+        .iter()
+        .for_each(|record| registry.merge(record.clone()));
+
+    registry
+}
+
+fn both(a: &Registry, b: &Registry) -> Registry {
+    let mut both = a.clone();
+    b.missing_from(&a.digest())
+        .into_iter()
+        .for_each(|record| both.merge(record));
+
+    both
+}
+
+/// Runs `test` on a clock that jumps ahead whenever every task is waiting, so
+/// an exchange that hangs fails at once.
+fn run<T>(test: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("a runtime starts")
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), test)
+                .await
+                .expect("the exchange does not hang")
+        })
+}
+
+/// Syncs two hosts over a pipe that holds `width` bytes. The first host reads
+/// only `cut` bytes before the connection breaks.
+fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Result<()>; 2] {
+    run(async {
+        let (near, far) = duplex(width);
+        // Each future owns its end, so that when one gives up the other sees
+        // the connection close.
+        let first = async move {
+            let (receive, send) = split(near);
+            exchange(a, send, receive.take(cut)).await
+        };
+        let second = async move {
+            let (receive, send) = split(far);
+            exchange(b, send, receive).await
+        };
+        let (first, second) = tokio::join!(first, second);
+        [first, second]
+    })
+}
+
+proptest! {
+    #[test]
+    fn a_sync_levels_both_hosts_however_narrow_the_pipe(
+        a in registry(),
+        b in registry(),
+        width in 1..20_000usize,
+    ) {
+        let expected = both(&a, &b).digest();
+        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        for result in sync(&a, &b, width, u64::MAX) {
+            prop_assert!(result.is_ok(), "{result:?}");
+        }
+        prop_assert_eq!(lock(&a).digest(), expected.clone());
+        prop_assert_eq!(lock(&b).digest(), expected);
+    }
+
+    #[test]
+    fn a_sync_cut_anywhere_keeps_what_arrived_and_the_next_one_finishes(
+        a in registry(),
+        b in registry(),
+        cut in 0..40_000u64,
+    ) {
+        let (before_a, before_b) = (a.clone(), b.clone());
+        let expected = both(&a, &b);
+        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        let _broken = sync(&a, &b, 1 << 16, cut);
+
+        // Nothing was lost and nothing was invented.
+        for (now, before) in [(&a, before_a), (&b, before_b)] {
+            prop_assert!(before.missing_from(&lock(now).digest()).is_empty());
+            prop_assert!(lock(now).missing_from(&expected.digest()).is_empty());
+        }
+
+        for result in sync(&a, &b, 1 << 16, u64::MAX) {
+            prop_assert!(result.is_ok(), "{result:?}");
+        }
+        prop_assert_eq!(lock(&a).digest(), expected.digest());
+        prop_assert_eq!(lock(&b).digest(), expected.digest());
+    }
+
+    #[test]
+    fn a_hostile_peer_cannot_change_a_registry_without_a_signed_record(
+        before in registry(),
+        mut bytes in vec(any::<u8>(), 0..2000),
+        plausible in any::<bool>(),
+    ) {
+        if plausible {
+            // An empty digest, then a record of the largest size.
+            let len = u32::try_from(Record::MAX_LEN).unwrap().to_be_bytes();
+            bytes.resize(Record::MAX_LEN, 0);
+            bytes = [&[0; 4], &len, &bytes[..]].concat();
+        }
+        let registry = Mutex::new(before.clone());
+        let result = run(async {
+            let (near, mut far) = duplex(1 << 20);
+            far.write_all(&bytes).await.unwrap();
+            far.shutdown().await.unwrap();
+            let (receive, send) = split(near);
+            exchange(&registry, send, receive).await
+        });
+        prop_assert!(result.is_err() || !plausible);
+        prop_assert_eq!(lock(&registry).digest(), before.digest());
+    }
+}
+
+#[test]
+fn records_sent_before_a_forged_one_are_kept() {
+    let genuine = &RECORDS[0];
+    let mut forged = RECORDS[5].as_bytes().to_vec();
+    forged[3000] ^= 1;
+    let frame = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes(), bytes].concat();
+    let bytes = [frame(&[]), frame(genuine.as_bytes()), frame(&forged)].concat();
+
+    let registry = Mutex::new(holding(&[]));
+    let result = run(async {
+        let mut sent = vec![];
+        exchange(&registry, &mut sent, &bytes[..]).await
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        lock(&registry).digest(),
+        holding(std::slice::from_ref(genuine)).digest()
+    );
+}
+
+#[test]
+fn a_frame_that_claims_to_be_huge_is_refused_unread() {
+    let registry = Mutex::new(holding(&[]));
+    let result = run(async {
+        let mut sent = vec![];
+        exchange(&registry, &mut sent, &u32::MAX.to_be_bytes()[..]).await
+    });
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("4294967295"), "{error}");
+}

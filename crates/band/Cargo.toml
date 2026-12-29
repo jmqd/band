@@ -12,8 +12,11 @@ anyhow = "1"
 band-core.workspace = true
 clap = { version = "4", features = ["derive"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
+rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
