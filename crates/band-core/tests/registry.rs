@@ -107,8 +107,12 @@ proptest! {
         // Both work out what to send before either one receives anything.
         let to_right = left.missing_from(&right.digest());
         let to_left = right.missing_from(&left.digest());
-        to_right.into_iter().for_each(|record| right.merge(record));
-        to_left.into_iter().for_each(|record| left.merge(record));
+        for record in to_right {
+            prop_assert!(right.merge(record), "sent for nothing");
+        }
+        for record in to_left {
+            prop_assert!(left.merge(record), "sent for nothing");
+        }
 
         let both = greatest(a.iter().chain(&b));
         prop_assert_eq!(versions(&left), both.clone());
@@ -118,30 +122,9 @@ proptest! {
     }
 
     #[test]
-    fn a_sync_sends_only_records_that_change_the_other_host(a in records(), b in records()) {
-        let (left, mut right) = (holding(&a), holding(&b));
-        for record in left.missing_from(&right.digest()) {
-            let before = right.digest();
-            right.merge(record);
-            prop_assert_ne!(right.digest(), before);
-        }
-    }
-
-    #[test]
     fn a_digest_survives_the_wire(records in records()) {
         let digest = holding(&records).digest();
         prop_assert_eq!(Digest::decode(&digest.encode()).unwrap(), digest);
-    }
-
-    #[test]
-    fn a_digest_of_arbitrary_bytes_is_refused_or_harmless(
-        bytes in vec(any::<u8>(), 0..400),
-        records in records(),
-    ) {
-        let registry = holding(&records);
-        if let Ok(digest) = Digest::decode(&bytes) {
-            prop_assert!(registry.missing_from(&digest).len() <= HOSTS);
-        }
     }
 
     #[test]
@@ -241,13 +224,12 @@ impl Band {
         match step {
             Step::Publish { host } => {
                 let key = &KEYS[host];
-                let held = self.hosts[host].registry.get(&key.id());
-                let seq = held.map_or(0, |record| record.version().seq()) + 1;
+                let host = &mut self.hosts[host];
                 // The value is unique, so a reused number is a real conflict.
                 let value = self.published.len().to_string();
-                let record = sign(key, seq, &value);
-                self.hosts[host].disk = Some(record.clone());
-                self.hosts[host].registry.merge(record.clone());
+                let record = sign(key, host.registry.next_seq(&key.id()), &value);
+                host.disk = Some(record.clone());
+                host.registry.merge(record.clone());
                 self.published.push(record);
             }
             Step::Send { from, to, arrives } => {

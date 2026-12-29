@@ -1,13 +1,15 @@
 //! Protocol core for band.
 //!
 //! Nothing in this crate does I/O: no sockets, no clocks, no threads. The
-//! daemon feeds events in and carries out what comes back, which lets all of
-//! it run under deterministic simulation.
+//! daemon calls it and carries out what it returns, so tests can run a whole
+//! band in one thread and choose every order of events.
 
 mod record;
 mod registry;
 
-pub use record::{DecodeError, HostId, Record, SigningKey, ValueTooLong, Version};
+pub use record::{
+    HostId, ParseHostIdError, Record, RecordError, SigningKey, ValueTooLong, Version,
+};
 pub use registry::{Digest, DigestError, Registry};
 
 /// One question and one answer on a fresh stream.

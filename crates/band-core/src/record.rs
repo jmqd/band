@@ -23,9 +23,9 @@ use aws_lc_rs::{
 use data_encoding::HEXLOWER;
 use thiserror::Error;
 
-/// Opens every record. It names the algorithm so that a second one can be
-/// added, and it keeps a record's signature from passing as one over any
-/// other kind of message.
+/// Opens every record. It keeps a record's signature from passing as one over
+/// any other kind of message, and it names the algorithm. A second format also
+/// needs a new sync protocol version, because `band/sync/0` promises this one.
 const FORMAT: &[u8; 24] = b"band/record/0 ML-DSA-87\n";
 const KEY_LEN: usize = 2592;
 const SIGNATURE_LEN: usize = 4627;
@@ -39,10 +39,7 @@ impl HostId {
     pub(crate) const LEN: usize = 32;
 
     fn of(public_key: &[u8; KEY_LEN]) -> Self {
-        let mut hash = digest::Context::new(&SHA256);
-        hash.update(b"band/host/0 ML-DSA-87\n");
-        hash.update(public_key);
-        Self(sha256(hash.finish()))
+        Self(sha256(&[b"band/host/0 ML-DSA-87\n", public_key]))
     }
 
     pub(crate) const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
@@ -95,8 +92,10 @@ pub struct Version {
 
 impl Version {
     fn of(seq: u64, value: &[u8]) -> Self {
-        let value_hash = sha256(digest::digest(&SHA256, value));
-        Self { seq, value_hash }
+        Self {
+            seq,
+            value_hash: sha256(&[value]),
+        }
     }
 
     pub fn seq(&self) -> u64 {
@@ -165,7 +164,7 @@ pub struct Record {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum DecodeError {
+pub enum RecordError {
     #[error("not a record in a known format")]
     Format,
     #[error("a record of the wrong length")]
@@ -184,8 +183,8 @@ struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
-    fn split(bytes: &'a [u8]) -> Result<Self, DecodeError> {
-        use DecodeError::{Format, Length};
+    fn split(bytes: &'a [u8]) -> Result<Self, RecordError> {
+        use RecordError::{Format, Length};
         let rest = bytes.strip_prefix(FORMAT).ok_or(Format)?;
         let (public_key, rest) = rest.split_first_chunk().ok_or(Length)?;
         let (seq, rest) = rest.split_first_chunk().ok_or(Length)?;
@@ -209,11 +208,11 @@ impl Record {
     pub const MAX_VALUE_LEN: usize = 1024;
     pub const MAX_LEN: usize = VALUE_START + Self::MAX_VALUE_LEN + SIGNATURE_LEN;
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         let fields = Fields::split(bytes)?;
         UnparsedPublicKey::new(&ML_DSA_87, fields.public_key)
             .verify(fields.signed, fields.signature)
-            .map_err(|_| DecodeError::Signature)?;
+            .map_err(|_| RecordError::Signature)?;
 
         Ok(Self {
             author: HostId::of(fields.public_key),
@@ -261,9 +260,12 @@ impl fmt::Debug for Record {
     }
 }
 
-fn sha256(digest: digest::Digest) -> [u8; 32] {
-    digest
-        .as_ref()
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = digest::Context::new(&SHA256);
+    parts.iter().for_each(|part| hash.update(part));
+    let hash = hash.finish();
+
+    hash.as_ref()
         .try_into()
         .expect("a SHA-256 digest is 32 bytes")
 }
@@ -301,9 +303,9 @@ mod proofs {
                     bytes[VALUE_START + value_len..].as_ptr()
                 );
             }
-            Err(DecodeError::Length) => {}
+            Err(RecordError::Length) => {}
             Err(e) => {
-                assert_eq!(e, DecodeError::Format);
+                assert_eq!(e, RecordError::Format);
                 assert!(!bytes.starts_with(FORMAT));
             }
         }

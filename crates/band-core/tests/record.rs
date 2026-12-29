@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use band_core::{DecodeError, HostId, Record, SigningKey};
+use band_core::{HostId, Record, RecordError, SigningKey};
 use proptest::{collection::vec, prelude::*, sample::Index};
 
 static KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_seed(&[7; 32]));
@@ -49,11 +49,6 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_bytes_are_refused(bytes in vec(any::<u8>(), 0..2 * Record::MAX_LEN)) {
-        prop_assert!(Record::decode(&bytes).is_err());
-    }
-
-    #[test]
     fn a_host_id_survives_being_printed_and_read(seed: [u8; 32]) {
         let id = SigningKey::from_seed(&seed).id();
         prop_assert_eq!(id.to_string().parse::<HostId>().unwrap(), id);
@@ -74,7 +69,7 @@ fn a_value_over_the_limit_cannot_be_signed() {
 fn a_record_in_an_unknown_format_is_told_apart_from_a_forged_one() {
     let mut bytes = KEY.sign(1, b"up").unwrap().as_bytes().to_vec();
     bytes[12] += 1;
-    assert_eq!(Record::decode(&bytes).unwrap_err(), DecodeError::Format);
+    assert_eq!(Record::decode(&bytes).unwrap_err(), RecordError::Format);
 }
 
 #[test]

@@ -13,14 +13,17 @@
 //! # Guarantees
 //!
 //! - Every record held was signed by its author, and its author is a member.
-//! - What a host holds for an author never goes back to a lesser version.
+//! - What a registry holds for an author never goes back to a lesser version.
+//!   A daemon that restarts begins with a new registry, which holds only the
+//!   host's own record.
 //! - Merging is idempotent, commutative and associative. Records may therefore
 //!   be lost, repeated, delayed or reordered, and hosts that have received the
 //!   same records still hold the same registry.
 //! - After a complete sync, both hosts hold the greater record of the two for
 //!   every author.
 //!
-//! `proofs/` states and proves these over a model of this file.
+//! `proofs/` proves these over a model of this file, except that authors are
+//! members and that signatures hold. The model takes both for granted.
 
 use std::collections::BTreeMap;
 
@@ -38,11 +41,16 @@ impl Registry {
     }
 
     /// Keeps `record` if its author is a member and it is greater than the one
-    /// held. Otherwise changes nothing.
-    pub fn merge(&mut self, record: Record) {
-        if let Some(held) = self.0.get_mut(&record.author()) {
-            keep_greater(held, record);
-        }
+    /// held. Otherwise changes nothing and returns false.
+    pub fn merge(&mut self, record: Record) -> bool {
+        self.0
+            .get_mut(&record.author())
+            .is_some_and(|held| keep_greater(held, record))
+    }
+
+    /// The sequence number for the next record that `id` publishes.
+    pub fn next_seq(&self, id: &HostId) -> u64 {
+        self.get(id).map_or(1, |held| held.version().seq() + 1)
     }
 
     /// Returns the record held for `id`, or `None` if there is none yet or
@@ -64,7 +72,7 @@ impl Registry {
         )
     }
 
-    /// Returns the records that would change the registry `digest` describes.
+    /// Returns the records that are news to the host that sent `digest`.
     pub fn missing_from(&self, digest: &Digest) -> Vec<Record> {
         self.0
             .values()
@@ -81,10 +89,14 @@ fn is_news(record: &Record, held: Option<Version>) -> bool {
     Some(record.version()) > held
 }
 
-fn keep_greater(held: &mut Option<Record>, record: Record) {
-    if is_news(&record, held.as_ref().map(Record::version)) {
+fn keep_greater(held: &mut Option<Record>, record: Record) -> bool {
+    let news = is_news(&record, held.as_ref().map(Record::version));
+
+    if news {
         *held = Some(record);
     }
+
+    news
 }
 
 /// The versions one host holds, by author: enough for another host to work
@@ -100,6 +112,11 @@ pub struct DigestError;
 const ENTRY_LEN: usize = HostId::LEN + 8 + 32;
 
 impl Digest {
+    /// The length of the digest of a band of `members` hosts, at most.
+    pub const fn max_len(members: usize) -> usize {
+        members * ENTRY_LEN
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         self.0.iter().map(encode_entry).collect::<Vec<_>>().concat()
     }
