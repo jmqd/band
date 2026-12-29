@@ -58,7 +58,7 @@ async fn main() -> Result<ExitCode> {
     match Cli::parse().command {
         Command::Init(HomeArg { home }) => {
             let keys = Home::new(home).init()?;
-            println!("{} {}", keys.signing.id(), keys.endpoint.public());
+            println!("{} {}", keys.signing_key.id(), keys.endpoint_key.public());
         }
         Command::Run { home, members } => {
             daemon::run(Home::new(home.home), Members::load(&members)?).await?;

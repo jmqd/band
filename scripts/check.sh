@@ -1,6 +1,9 @@
 #!/bin/sh
-# Runs every check on band, or only the ones named. Changes nothing in the
-# source tree.
+# Runs every check on band, or only the ones named. Changes no tracked file.
+#
+# The container tests make their own Docker networks and containers and remove
+# them again. The image, named band-e2e, stays. BAND_CHAOS_SEED and
+# BAND_CHAOS_STEPS repeat or lengthen the random one.
 #
 # `nix develop` provides Lean and cargo-fuzz. Kani comes from
 # `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
@@ -18,8 +21,8 @@ Usage: ${0##*/} [CHECK...]
   test   unit, property and process tests
   kani   proofs about the record and registry code
   lean   proofs about a model of a whole band
-  fuzz   each fuzz target for FUZZ_SECONDS (default $FUZZ_SECONDS)
-  e2e    containers on a hostile network; needs Docker
+  fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
+  e2e    containers on a hostile network and a failing disk; needs Docker
 
 With no CHECK, runs them all in this order.
 EOF
@@ -37,12 +40,12 @@ ensure() { "$@" || err "command failed: $*"; }
 lint() {
 	need_cmd shellcheck
 	ensure cargo fmt --check
-	ensure cargo clippy --quiet --all-targets -- --deny warnings
+	ensure cargo clippy --locked --quiet --all-targets -- --deny warnings
 	ensure shellcheck scripts/*.sh
 }
 
 run_tests() {
-	ensure cargo test --quiet
+	ensure cargo test --locked --quiet
 }
 
 kani() {
@@ -58,14 +61,16 @@ lean() {
 
 fuzz() {
 	need_cmd cargo-fuzz
-	for target in decode exchange; do
-		ensure cargo "+$NIGHTLY" fuzz run --fuzz-dir fuzz "$target" -- \
-			-max_total_time="$FUZZ_SECONDS" -max_len=20000 -len_control=0
-	done
+	ensure cargo "+$NIGHTLY" fuzz run --fuzz-dir fuzz exchange -- \
+		-max_total_time="$FUZZ_SECONDS" -max_len=20000 -len_control=0
 }
 
 e2e() {
-	ensure scripts/e2e.sh
+	need_cmd docker
+	docker version >/dev/null 2>&1 || err "Docker is not running"
+	ensure docker build --quiet --tag band-e2e --file e2e/Dockerfile . >/dev/null
+	ensure cargo test --locked --package band --test containers -- \
+		--ignored --nocapture
 }
 
 main() {

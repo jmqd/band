@@ -15,10 +15,10 @@ pub struct Home(PathBuf);
 
 /// The two keys that make up a host's identity.
 pub struct Keys {
-    /// Signs records. Its hash is the host's ID.
-    pub signing: SigningKey,
-    /// Opens connections. iroh names an endpoint by its public half.
-    pub endpoint: SecretKey,
+    /// Signs records. The hash of its public half is the host's ID.
+    pub signing_key: SigningKey,
+    /// Opens connections. Its public half is the host's endpoint ID.
+    pub endpoint_key: SecretKey,
 }
 
 impl Home {
@@ -26,33 +26,61 @@ impl Home {
         Self(dir)
     }
 
-    /// Returns this host's keys, creating them on first use.
+    /// Returns this host's keys, creating them on first use. Once this
+    /// returns, they survive a power cut.
     pub fn init(&self) -> Result<Keys> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.0)
-            .with_context(|| format!("cannot create {}", self.0.display()))?;
-
-        for path in [self.signing_key(), self.endpoint_key()] {
-            create_seed(&path).with_context(|| format!("cannot create {}", path.display()))?;
+        match DirBuilder::new().mode(0o700).create(&self.0) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                return Err(e).with_context(|| format!("cannot create {}", self.0.display()));
+            }
+            _ => {}
         }
 
-        self.sync_directory()?;
+        let dir = fs::canonicalize(&self.0)
+            .with_context(|| format!("cannot find {}", self.0.display()))?;
+        sync_directory(dir.parent().unwrap_or(&dir))?;
+
+        if !self.missing_keys()?.is_empty() {
+            // Under the lock, no other call can have made them meanwhile.
+            let _lock = self.lock()?;
+
+            for path in self.missing_keys()? {
+                self.write(&path, &rand::random::<[u8; 32]>())?;
+            }
+        }
+
         self.keys()
+    }
+
+    fn missing_keys(&self) -> Result<Vec<PathBuf>> {
+        let mut missing = vec![];
+
+        for path in [self.signing_key_path(), self.endpoint_key_path()] {
+            // Only a clear "no" counts, because creating a key replaces it.
+            if !fs::exists(&path).with_context(|| format!("cannot check {}", path.display()))? {
+                missing.push(path);
+            }
+        }
+
+        Ok(missing)
     }
 
     pub fn keys(&self) -> Result<Keys> {
         Ok(Keys {
-            signing: SigningKey::from_seed(&read_seed(&self.signing_key())?),
-            endpoint: SecretKey::from_bytes(&read_seed(&self.endpoint_key())?),
+            signing_key: SigningKey::from_seed(&read_seed(&self.signing_key_path())?),
+            endpoint_key: SecretKey::from_bytes(&read_seed(&self.endpoint_key_path())?),
         })
     }
 
-    /// Claims this directory until the returned file is dropped or the
-    /// process ends. Two daemons that shared it would each publish under the
-    /// same sequence numbers.
-    pub fn lock(&self) -> Result<File> {
+    /// Takes this directory for one daemon.
+    pub fn claim(self) -> Result<ClaimedHome> {
+        Ok(ClaimedHome {
+            _lock: self.lock()?,
+            home: self,
+        })
+    }
+
+    fn lock(&self) -> Result<File> {
         let path = self.0.join("lock");
         let file =
             File::create(&path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -60,7 +88,7 @@ impl Home {
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => {
-                bail!("a daemon is already running in {}", self.0.display())
+                bail!("another band process is using {}", self.0.display())
             }
             Err(TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("cannot lock {}", path.display()))
@@ -68,69 +96,39 @@ impl Home {
         }
     }
 
-    /// Returns the last record that this host published, if it ever has.
-    pub fn record(&self) -> Result<Option<Record>> {
-        let path = self.record_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-        };
-        let record = Record::decode(&bytes)
-            .with_context(|| format!("{} does not hold a valid record", path.display()))?;
-
-        Ok(Some(record))
-    }
-
-    /// Replaces this host's record. A crash at any point leaves either the old
-    /// record or the new one, and once this returns, the new one.
-    pub fn save(&self, record: &Record) -> Result<()> {
-        let path = self.record_path();
+    /// Writes a private file whole. After a crash the file is as it was
+    /// before or as it is after, and once this returns, as it is after. Only
+    /// the holder of the lock may call this, because drafts share a name.
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let draft = path.with_extension("new");
         let write = || {
-            let mut file = File::create(&draft)?;
-            file.write_all(record.as_bytes())?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&draft)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&draft, &path)
+            fs::rename(&draft, path)
         };
         write().with_context(|| format!("cannot write {}", path.display()))?;
-        self.sync_directory()
-    }
-
-    /// Opens the socket that local commands use. Only the daemon that holds
-    /// the lock may call this, so a socket already here is a dead daemon's.
-    pub fn listen(&self) -> Result<UnixListener> {
-        let path = self.socket_path();
-
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot replace {}", path.display()));
-            }
-            _ => {}
-        }
-        UnixListener::bind(&path).with_context(|| format!("cannot listen on {}", path.display()))
+        sync_directory(&self.0)
     }
 
     pub async fn connect(&self) -> Result<UnixStream> {
         let path = self.socket_path();
         UnixStream::connect(&path)
             .await
-            .with_context(|| format!("no daemon is running on {}", path.display()))
-    }
-
-    /// Makes the names of new files in the directory survive a power cut.
-    fn sync_directory(&self) -> Result<()> {
-        File::open(&self.0)
-            .and_then(|dir| dir.sync_all())
-            .with_context(|| format!("cannot sync {}", self.0.display()))
+            .with_context(|| format!("cannot reach a daemon at {}", path.display()))
     }
 
     // Each key's file name records its algorithm, so that others can be added.
-    fn signing_key(&self) -> PathBuf {
+    fn signing_key_path(&self) -> PathBuf {
         self.0.join("ml-dsa-87.key")
     }
 
-    fn endpoint_key(&self) -> PathBuf {
+    fn endpoint_key_path(&self) -> PathBuf {
         self.0.join("ed25519.key")
     }
 
@@ -143,22 +141,57 @@ impl Home {
     }
 }
 
-/// Writes 32 random bytes to `path`, unless it exists.
-fn create_seed(path: &Path) -> std::io::Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path);
+/// A home that no other daemon can use until this is dropped. Two daemons that
+/// shared one would each publish under the same sequence numbers.
+pub struct ClaimedHome {
+    home: Home,
+    _lock: File,
+}
 
-    match file {
-        Ok(mut file) => {
-            file.write_all(&rand::random::<[u8; 32]>())?;
-            file.sync_all()
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+impl ClaimedHome {
+    /// Returns the last record that this host published, if it ever has.
+    pub fn record(&self) -> Result<Option<Record>> {
+        // A daemon that died while saving may have left a record that a power
+        // cut could still undo. Nobody may see it before that is settled.
+        sync_directory(&self.home.0)?;
+        let path = self.home.record_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        let record = Record::decode(&bytes)
+            .with_context(|| format!("{} does not hold a valid record", path.display()))?;
+
+        Ok(Some(record))
     }
+
+    /// Replaces this host's record for good.
+    pub fn save(&self, record: &Record) -> Result<()> {
+        self.home.write(&self.home.record_path(), record.as_bytes())
+    }
+
+    /// Opens the socket that local commands use. No other daemon is running
+    /// here, so a socket already in place is a dead one's.
+    pub fn listen(&self) -> Result<UnixListener> {
+        let path = self.home.socket_path();
+
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("cannot replace {}", path.display()));
+            }
+            _ => {}
+        }
+
+        UnixListener::bind(&path).with_context(|| format!("cannot listen on {}", path.display()))
+    }
+}
+
+/// Makes the names of new files in a directory survive a power cut.
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("cannot sync {}", path.display()))
 }
 
 fn read_seed(path: &Path) -> Result<[u8; 32]> {

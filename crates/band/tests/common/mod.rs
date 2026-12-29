@@ -17,7 +17,7 @@ use tempfile::TempDir;
 pub struct Host {
     pub home: PathBuf,
     /// This host's line in the members file.
-    line: String,
+    pub line: String,
 }
 
 pub struct Running(Child);
@@ -93,14 +93,21 @@ impl Host {
         running
     }
 
-    pub fn ask(&self, command: &str, input: &[&str]) -> Output {
-        band()
-            .arg(command)
-            .arg("--home")
-            .arg(&self.home)
-            .args(input)
-            .output()
-            .expect("band runs")
+    /// Checks that the daemon refuses to start, and says why.
+    pub fn fails_to_run(&self, members: &Path, why: &str) {
+        let output = self.daemon(members).output().expect("band runs");
+        assert!(!output.status.success(), "{output:?}");
+        assert!(stderr(&output).contains(why), "{output:?}");
+    }
+
+    pub fn command(&self, name: &str, input: &[&str]) -> Command {
+        let mut command = band();
+        command.arg(name).arg("--home").arg(&self.home).args(input);
+        command
+    }
+
+    pub fn ask(&self, name: &str, input: &[&str]) -> Output {
+        self.command(name, input).output().expect("band runs")
     }
 
     /// Publishes `value` and returns its sequence number.

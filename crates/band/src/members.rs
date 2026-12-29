@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
+use band::sync::MAX_MEMBERS;
 use band_core::HostId;
 use iroh::EndpointId;
 
@@ -9,7 +10,7 @@ pub struct Member {
     /// Names the host, and proves which records it wrote.
     pub id: HostId,
     /// Proves who is at the other end of a connection.
-    pub endpoint: EndpointId,
+    pub endpoint_id: EndpointId,
     pub address: SocketAddr,
 }
 
@@ -33,24 +34,30 @@ impl Members {
                 .with_context(|| format!("{}:{}", path.display(), index + 1))?;
         }
 
+        ensure!(
+            members.0.len() <= MAX_MEMBERS,
+            "{} lists over {MAX_MEMBERS} members, the most that can sync",
+            path.display()
+        );
+
         Ok(members)
     }
 
     fn add(&mut self, line: &str) -> Result<()> {
         let fields: Vec<_> = line.split_whitespace().collect();
 
-        let &[id, endpoint, address] = fields.as_slice() else {
-            bail!("expected `<host ID> <endpoint ID> <IP:port>`");
+        let &[id, endpoint_id, address] = fields.as_slice() else {
+            bail!("expected `<host ID> <endpoint ID> <IP:port>`; `band init` prints both IDs");
         };
 
         let member = Member {
             id: id.parse()?,
-            endpoint: endpoint.parse().context("bad endpoint ID")?,
+            endpoint_id: endpoint_id.parse().context("bad endpoint ID")?,
             address: address.parse().context("bad address")?,
         };
         ensure!(
-            self.by_endpoint(&member.endpoint).is_none(),
-            "endpoint {endpoint} is listed twice"
+            self.by_endpoint_id(&member.endpoint_id).is_none(),
+            "endpoint {endpoint_id} is listed twice"
         );
         ensure!(
             self.0.insert(member.id, member).is_none(),
@@ -64,8 +71,8 @@ impl Members {
         self.0.get(id)
     }
 
-    pub fn by_endpoint(&self, endpoint: &EndpointId) -> Option<&Member> {
-        self.iter().find(|member| member.endpoint == *endpoint)
+    pub fn by_endpoint_id(&self, id: &EndpointId) -> Option<&Member> {
+        self.iter().find(|member| member.endpoint_id == *id)
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Member> {

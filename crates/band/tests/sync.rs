@@ -9,8 +9,12 @@ use std::{
 use anyhow::Result;
 use band::sync::{exchange, lock};
 use band_core::{Record, Registry, SigningKey};
-use proptest::{collection::vec, prelude::*, sample::select};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
+use proptest::{
+    collection::vec,
+    prelude::*,
+    sample::{Index, select},
+};
+use tokio::io::{AsyncReadExt, duplex, split};
 
 static KEYS: LazyLock<[SigningKey; 4]> =
     LazyLock::new(|| std::array::from_fn(|n| SigningKey::from_seed(&[n as u8; 32])));
@@ -32,18 +36,20 @@ fn registry() -> impl Strategy<Value = Registry> {
 
 fn holding(records: &[Record]) -> Registry {
     let mut registry = Registry::new(KEYS.iter().map(SigningKey::id));
-    records
-        .iter()
-        .for_each(|record| registry.merge(record.clone()));
+
+    for record in records {
+        registry.merge(record.clone());
+    }
 
     registry
 }
 
 fn both(a: &Registry, b: &Registry) -> Registry {
     let mut both = a.clone();
-    b.missing_from(&a.digest())
-        .into_iter()
-        .for_each(|record| both.merge(record));
+
+    for record in b.missing_from(&a.digest()) {
+        both.merge(record);
+    }
 
     both
 }
@@ -124,48 +130,63 @@ proptest! {
     }
 
     #[test]
-    fn a_hostile_peer_cannot_change_a_registry_without_a_signed_record(
+    fn a_hostile_peer_gets_nowhere_past_its_genuine_records(
         before in registry(),
-        mut bytes in vec(any::<u8>(), 0..2000),
-        plausible in any::<bool>(),
+        pieces in vec(piece(), 0..6),
     ) {
-        if plausible {
-            // An empty digest, then a record of the largest size.
-            let len = u32::try_from(Record::MAX_LEN).unwrap().to_be_bytes();
-            bytes.resize(Record::MAX_LEN, 0);
-            bytes = [&[0; 4], &len, &bytes[..]].concat();
+        let mut expected = before.clone();
+        for piece in &pieces {
+            let Piece::Genuine(record) = piece else { break };
+            expected.merge(record.clone());
         }
-        let registry = Mutex::new(before.clone());
-        let result = run(async {
-            let (near, mut far) = duplex(1 << 20);
-            far.write_all(&bytes).await.unwrap();
-            far.shutdown().await.unwrap();
-            let (receive, send) = split(near);
-            exchange(&registry, send, receive).await
-        });
-        prop_assert!(result.is_err() || !plausible);
-        prop_assert_eq!(lock(&registry).digest(), before.digest());
+        let honest = pieces.iter().all(|piece| matches!(piece, Piece::Genuine(_)));
+
+        let digest = frame(&[]);
+        let sent = pieces.iter().map(Piece::bytes).fold(digest, |sent, bytes| [sent, bytes].concat());
+        let sent = [sent, frame(&[])].concat();
+        let registry = Mutex::new(before);
+        let result = run(exchange(&registry, tokio::io::sink(), &sent[..]));
+        prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
+        prop_assert_eq!(lock(&registry).digest(), expected.digest());
     }
 }
 
-#[test]
-fn records_sent_before_a_forged_one_are_kept() {
-    let genuine = &RECORDS[0];
-    let mut forged = RECORDS[5].as_bytes().to_vec();
-    forged[3000] ^= 1;
-    let frame = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes(), bytes].concat();
-    let bytes = [frame(&[]), frame(genuine.as_bytes()), frame(&forged)].concat();
+/// Something that a hostile peer can send in place of a record.
+#[derive(Clone, Debug)]
+enum Piece {
+    Genuine(Record),
+    Damaged(Record, Index, u8),
+    Garbage(Vec<u8>),
+}
 
-    let registry = Mutex::new(holding(&[]));
-    let result = run(async {
-        let mut sent = vec![];
-        exchange(&registry, &mut sent, &bytes[..]).await
-    });
-    assert!(result.is_err());
-    assert_eq!(
-        lock(&registry).digest(),
-        holding(std::slice::from_ref(genuine)).digest()
-    );
+impl Piece {
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Genuine(record) => frame(record.as_bytes()),
+            Self::Damaged(record, at, xor) => {
+                let mut bytes = record.as_bytes().to_vec();
+                bytes[at.index(record.as_bytes().len())] ^= xor;
+                frame(&bytes)
+            }
+            Self::Garbage(bytes) => frame(bytes),
+        }
+    }
+}
+
+fn piece() -> impl Strategy<Value = Piece> {
+    let genuine = || select(&RECORDS[..]);
+
+    prop_oneof![
+        4 => genuine().prop_map(Piece::Genuine),
+        1 => (genuine(), any::<Index>(), 1..=u8::MAX)
+            .prop_map(|(record, at, xor)| Piece::Damaged(record, at, xor)),
+        1 => vec(any::<u8>(), 1..9000).prop_map(Piece::Garbage),
+    ]
+}
+
+fn frame(bytes: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(bytes.len()).expect("the frame is short");
+    [&len.to_be_bytes(), bytes].concat()
 }
 
 #[test]

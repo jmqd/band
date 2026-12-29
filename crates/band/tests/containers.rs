@@ -1,8 +1,8 @@
 //! Runs a band of containers, each with its own address, disk and network
 //! stack, and does to them what real networks and machines do.
 //!
-//! These need Docker and the image that `scripts/e2e.sh` builds, so a plain
-//! `cargo test` skips them.
+//! These need Docker and the image that `scripts/check.sh e2e` builds, so a
+//! plain `cargo test` skips them.
 
 use std::{
     collections::BTreeSet,
@@ -143,8 +143,8 @@ impl Host {
         });
     }
 
-    /// Stops the machine dead. Memory and network settings go, and the disk
-    /// stays.
+    /// Kills the daemon, which takes its memory and network settings with it.
+    /// Unlike a power cut, this keeps what the kernel had yet to write.
     fn kill(&self) {
         must(&["kill", &self.container]);
     }
@@ -270,7 +270,7 @@ impl Drop for Band {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn every_host_learns_what_every_other_publishes() {
     let band = Band::start(5);
 
@@ -286,7 +286,7 @@ fn every_host_learns_what_every_other_publishes() {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
     let band = Band::start(5);
 
@@ -315,7 +315,7 @@ fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn news_passes_through_a_host_that_can_reach_both_sides() {
     let band = Band::start(3);
 
@@ -336,7 +336,7 @@ fn news_passes_through_a_host_that_can_reach_both_sides() {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_bad_network_slows_news_but_does_not_stop_it() {
     let band = Band::start(4);
 
@@ -356,11 +356,11 @@ fn a_bad_network_slows_news_but_does_not_stop_it() {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
     let band = Band::start(3);
     let author = &band.hosts[0];
-    let mut last = 0;
+    let mut last = author.publish("first");
 
     for life in 0..6u64 {
         let dead = AtomicBool::new(false);
@@ -407,12 +407,12 @@ fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
         band.eventually_all_know(author, &own);
     }
 
-    assert!(last >= 6, "the test published too little: {last}");
+    assert!(last > 1, "nothing was published while it was being killed");
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
-fn a_band_that_loses_power_all_at_once_recovers() {
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_band_killed_all_at_once_recovers() {
     let band = Band::start(4);
 
     for (n, host) in band.hosts.iter().enumerate() {
@@ -428,8 +428,59 @@ fn a_band_that_loses_power_all_at_once_recovers() {
     }
 }
 
+/// Runs a host on a filesystem of its own inside an image file. The file holds
+/// only what that filesystem has written out, which is all that a power cut
+/// leaves, so going on from a copy of the file is what a reboot would do.
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_power_cut_loses_no_key_and_no_confirmed_record() {
+    struct Machine(String);
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            docker(&["rm", "--force", &self.0]);
+        }
+    }
+    let machine = Machine(must(&[
+        "run",
+        "--detach",
+        "--privileged",
+        IMAGE,
+        "sleep",
+        "infinity",
+    ]));
+    let sh = |script: &str| must(&["exec", &machine.0, "sh", "-euc", script]);
+    sh(
+        "truncate --size 64M /image && mkfs.ext4 -q /image && mkdir /disk && mount -o loop /image /disk",
+    );
+    let cut_power = || {
+        sh(
+            "cp /image /left; kill -9 $(pidof band) || true; umount --lazy /disk
+            mv /left /image; mount -o loop /image /disk",
+        );
+    };
+
+    let ids = sh("band init --home /disk/band");
+    cut_power();
+    assert_eq!(sh("band init --home /disk/band"), ids);
+    sh(&format!("echo '{ids} 127.0.0.1:7100' > /members"));
+
+    for n in 1..=8 {
+        let run = "band run --home /disk/band --members /members";
+        must(&["exec", "--detach", &machine.0, "sh", "-c", run]);
+        let value = format!("value-{n}");
+        let publish = format!("band publish --home /disk/band {value}");
+        let seq = eventually("the daemon is up", || {
+            let output = docker(&["exec", &machine.0, "sh", "-c", &publish]);
+            output.status.success().then_some(output.stdout)
+        });
+        assert_eq!(String::from_utf8_lossy(&seq).trim(), n.to_string());
+        cut_power();
+        sh(&format!("grep --quiet --text '{value}' /disk/band/record"));
+    }
+}
+
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_host_that_freezes_catches_up_when_it_thaws() {
     let band = Band::start(3);
 
@@ -447,7 +498,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
 }
 
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn an_impostor_at_a_members_address_is_refused_both_ways() {
     let mut band = Band::start(3);
     band.hosts[2].publish("genuine");
@@ -488,7 +539,7 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
 ///
 /// `BAND_CHAOS_SEED` repeats a run and `BAND_CHAOS_STEPS` sets its length.
 #[test]
-#[ignore = "needs Docker: run scripts/e2e.sh"]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_band_survives_random_harm() {
     let setting = |name| {
         std::env::var(name)

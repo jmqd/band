@@ -1,13 +1,16 @@
 use std::{
+    collections::BTreeSet,
+    fmt,
+    io::Write,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use band::sync::{self, exchange, lock};
 use band_core::{
-    HostId, Record, Registry, SigningKey,
+    HostId, Registry, SigningKey,
     ping::{self, PING, PONG},
 };
 use iroh::{
@@ -25,12 +28,16 @@ use tokio::{
 };
 
 use crate::{
-    home::{Home, Keys},
+    home::{ClaimedHome, Home, Keys},
     members::{Member, Members},
 };
 
-/// How long one exchange with a member may take, connection included.
-const PATIENCE: Duration = Duration::from_secs(3);
+/// How long another host may take to connect, to answer a ping, or to hang up.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long the exchange of a sync may take. Over a slow link with packet loss,
+/// a large band's digests alone need several seconds.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often this host starts a sync with another.
 const GOSSIP_INTERVAL: Duration = Duration::from_secs(1);
@@ -39,47 +46,60 @@ const GOSSIP_INTERVAL: Duration = Duration::from_secs(1);
 const NOT_A_MEMBER: u32 = 1;
 
 struct Daemon {
-    home: Home,
+    /// Held for the whole of each publish, so that every record gets its own
+    /// number. It has its own lock so that a slow disk delays nothing else.
+    home: Mutex<ClaimedHome>,
     signing_key: SigningKey,
     endpoint: Endpoint,
     members: Members,
     registry: Mutex<Registry>,
+    /// The hosts whose last sync failed.
+    unreachable: Mutex<BTreeSet<HostId>>,
 }
 
 /// Runs until the process is told to stop.
 pub async fn run(home: Home, members: Members) -> Result<()> {
-    let _lock = home.lock()?;
-    let Keys { signing, endpoint } = home.keys()?;
-    let id = signing.id();
+    let Keys {
+        signing_key,
+        endpoint_key,
+    } = home.keys()?;
+    let home = home.claim()?;
+    let id = signing_key.id();
     let member = members
         .get(&id)
         .with_context(|| format!("this host, {id}, is not in the members file"))?;
     ensure!(
-        member.endpoint == endpoint.public(),
+        member.endpoint_id == endpoint_key.public(),
         "the members file lists another endpoint for this host, whose own is {}",
-        endpoint.public()
+        endpoint_key.public()
     );
     let mut registry = Registry::new(members.iter().map(|member| member.id));
 
     if let Some(record) = home.record()? {
+        ensure!(
+            record.author() == id,
+            "the record saved here belongs to another host, {}",
+            record.author()
+        );
         registry.merge(record);
     }
 
     let mut terminate = signal(SignalKind::terminate())?;
-    let endpoint = bind(endpoint, member.address).await?;
+    let endpoint = bind(endpoint_key, member.address).await?;
     let socket = home.listen()?;
     println!("ready {id} {}", member.address);
 
     let daemon = Arc::new(Daemon {
-        home,
-        signing_key: signing,
+        home: Mutex::new(home),
+        signing_key,
         endpoint,
         members,
         registry: Mutex::new(registry),
+        unreachable: Mutex::default(),
     });
     let result = tokio::select! {
-        () = daemon.clone().serve_members() => Ok(()),
-        () = daemon.gossip() => Ok(()),
+        () = daemon.clone().serve_members() => Err(anyhow!("the network endpoint stopped")),
+        never = daemon.clone().gossip() => never,
         result = daemon.clone().serve_local(socket) => result,
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         _ = terminate.recv() => Ok(()),
@@ -122,10 +142,27 @@ impl Daemon {
         self.signing_key.id()
     }
 
-    /// Syncs with every other member once, in random order, then starts over.
-    /// Random order spreads news fast, and taking turns bounds how long any
-    /// two live hosts go without a sync.
-    async fn gossip(&self) {
+    /// Signs `value` as this host's newest record and returns its sequence
+    /// number. Other hosts learn of it by gossip.
+    fn publish(&self, value: &[u8]) -> Result<u64> {
+        let home = lock(&self.home);
+        let seq = lock(&self.registry).next_seq(&self.id());
+        let record = self.signing_key.sign(seq, value)?;
+        // The disk comes first. If another host could see the record before a
+        // crash lost it, this host would reuse the number.
+        home.save(&record)?;
+        ensure!(
+            lock(&self.registry).merge(record),
+            "the band had a later record of this host than its own disk; publish again"
+        );
+
+        Ok(seq)
+    }
+
+    /// Starts a sync with every other member once, in random order, then goes
+    /// round again. Random order spreads news fast, and taking turns bounds
+    /// how long any two live hosts go without a sync.
+    async fn gossip(self: Arc<Self>) -> ! {
         let mut ticks = interval(GOSSIP_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut turns: Vec<Member> = vec![];
@@ -138,80 +175,39 @@ impl Daemon {
                 turns.shuffle(&mut rand::rng());
             }
 
-            if let Some(peer) = turns.pop()
-                && let Err(e) = patiently(self.sync(&peer)).await
-            {
-                eprintln!("band: no sync with {}: {e:#}", peer.id);
+            if let Some(peer) = turns.pop() {
+                // A dead host must not hold up the turns of live ones.
+                let daemon = self.clone();
+                tokio::spawn(async move {
+                    let result = daemon.sync(&peer).await;
+                    daemon.note(peer.id, result);
+                });
             }
         }
     }
 
-    /// Signs `value` as this host's newest record and returns its sequence
-    /// number. Other hosts learn of it by gossip.
-    fn publish(&self, value: &[u8]) -> Result<u64> {
-        // Holding the lock throughout gives each value its own number.
-        let mut registry = lock(&self.registry);
-        let held = registry.get(&self.id());
-        let seq = held.map_or(0, |record| record.version().seq()) + 1;
-        let record = self.signing_key.sign(seq, value)?;
-        // The disk comes first. If another host could see the record before a
-        // crash lost it, this host would reuse the number.
-        self.home.save(&record)?;
-        registry.merge(record);
-        Ok(seq)
-    }
+    /// Logs how a sync went only if the last one went otherwise, so that a
+    /// host that stays down costs one line.
+    fn note(&self, peer: HostId, result: Result<()>) {
+        let mut unreachable = lock(&self.unreachable);
 
-    async fn serve_members(self: Arc<Self>) {
-        while let Some(incoming) = self.endpoint.accept().await {
-            let daemon = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = patiently(daemon.answer(incoming)).await {
-                    eprintln!("band: dropped a connection: {e:#}");
-                }
-            });
+        match result {
+            Ok(()) if unreachable.remove(&peer) => log(format_args!("syncing with {peer} again")),
+            Err(e) if unreachable.insert(peer) => log(format_args!("no sync with {peer}: {e:#}")),
+            _ => {}
         }
-    }
-
-    async fn answer(&self, incoming: Incoming) -> Result<()> {
-        let connection = incoming.await?;
-        let peer = connection.remote_id();
-
-        let Some(member) = self.members.by_endpoint(&peer) else {
-            connection.close(NOT_A_MEMBER.into(), b"not a member");
-            bail!("refused endpoint {peer}: not a member");
-        };
-
-        let (mut send, mut receive) = connection.accept_bi().await?;
-        let answered = if connection.alpn() == sync::ALPN {
-            exchange(&self.registry, &mut send, &mut receive).await
-        } else {
-            pong(&mut send, &mut receive).await
-        };
-        answered.with_context(|| format!("talking to {}", member.id))?;
-        send.finish()?;
-        // Dropping the connection could discard an answer still in flight, so
-        // wait for the caller to hang up.
-        connection.closed().await;
-        Ok(())
-    }
-
-    async fn dial(
-        &self,
-        member: &Member,
-        alpn: &[u8],
-    ) -> Result<(Connection, SendStream, RecvStream)> {
-        let peer = EndpointAddr::new(member.endpoint).with_ip_addr(member.address);
-        let connection = self.endpoint.connect(peer, alpn).await?;
-        let (send, receive) = connection.open_bi().await?;
-        Ok((connection, send, receive))
     }
 
     async fn sync(&self, member: &Member) -> Result<()> {
         let (connection, mut send, mut receive) = self.dial(member, sync::ALPN).await?;
-        exchange(&self.registry, &mut send, &mut receive).await?;
-        // The other end finishes its stream only after it has everything, so
-        // hanging up before then could discard records still in flight.
-        receive.read_to_end(0).await?;
+        in_time("syncing", EXCHANGE_TIMEOUT, async {
+            exchange(&self.registry, &mut send, &mut receive).await?;
+            // The other end finishes its stream only after it has everything,
+            // so hanging up before then could discard records still in flight.
+            receive.read_to_end(0).await?;
+            Ok(())
+        })
+        .await?;
         connection.close(0u32.into(), b"done");
         Ok(())
     }
@@ -220,14 +216,77 @@ impl Daemon {
     async fn ping(&self, member: &Member) -> Result<Duration> {
         let (connection, mut send, mut receive) = self.dial(member, ping::ALPN).await?;
         let start = Instant::now();
-        send.write_all(&PING).await?;
-        send.finish()?;
-        let mut message = [0; PONG.len()];
-        receive.read_exact(&mut message).await?;
+        in_time("answering", REPLY_TIMEOUT, async {
+            send.write_all(&PING).await?;
+            send.finish()?;
+            let mut message = [0; PONG.len()];
+            receive.read_exact(&mut message).await?;
+            ensure!(message == PONG, "answered with something other than a pong");
+            Ok(())
+        })
+        .await?;
         let took = start.elapsed();
-        ensure!(message == PONG, "answered with something other than a pong");
         connection.close(0u32.into(), b"done");
         Ok(took)
+    }
+
+    async fn dial(
+        &self,
+        member: &Member,
+        alpn: &[u8],
+    ) -> Result<(Connection, SendStream, RecvStream)> {
+        let address = EndpointAddr::new(member.endpoint_id).with_ip_addr(member.address);
+        let what = format!("connecting to {}", member.address);
+
+        in_time(&what, REPLY_TIMEOUT, async {
+            let connection = self.endpoint.connect(address, alpn).await?;
+            let (send, receive) = connection.open_bi().await?;
+            Ok((connection, send, receive))
+        })
+        .await
+    }
+
+    async fn serve_members(self: Arc<Self>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                let from = incoming.remote_addr();
+
+                if let Err(e) = daemon.answer(incoming).await {
+                    log(format_args!("dropped a connection from {from:?}: {e:#}"));
+                }
+            });
+        }
+    }
+
+    async fn answer(&self, incoming: Incoming) -> Result<()> {
+        let connection =
+            in_time("connecting", REPLY_TIMEOUT, async { Ok(incoming.await?) }).await?;
+        let endpoint_id = connection.remote_id();
+
+        let Some(member) = self.members.by_endpoint_id(&endpoint_id) else {
+            connection.close(NOT_A_MEMBER.into(), b"not a member");
+            bail!("refused endpoint {endpoint_id}: not a member");
+        };
+
+        in_time("talking", EXCHANGE_TIMEOUT, async {
+            let (mut send, mut receive) = connection.accept_bi().await?;
+
+            if connection.alpn() == sync::ALPN {
+                exchange(&self.registry, &mut send, &mut receive).await?;
+            } else {
+                pong(&mut send, &mut receive).await?;
+            }
+
+            Ok(send.finish()?)
+        })
+        .await
+        .with_context(|| format!("no answer for {}", member.id))?;
+        // Dropping the connection could discard an answer still in flight, so
+        // give the caller time to hang up. If it never does, it has crashed,
+        // and there is nothing left to do for it.
+        drop(timeout(REPLY_TIMEOUT, connection.closed()).await);
+        Ok(())
     }
 
     async fn serve_local(self: Arc<Self>, socket: UnixListener) -> Result<()> {
@@ -236,7 +295,7 @@ impl Daemon {
             let daemon = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = daemon.command(stream).await {
-                    eprintln!("band: local command failed: {e:#}");
+                    log(format_args!("cannot answer a local command: {e:#}"));
                 }
             });
         }
@@ -248,19 +307,16 @@ impl Daemon {
     async fn command(self: Arc<Self>, stream: UnixStream) -> Result<()> {
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
-        let mut name = String::new();
+        let (mut name, mut input) = (String::new(), vec![]);
         read.read_line(&mut name).await?;
+        read.read_to_end(&mut input).await?;
+
         let answer = match name.trim_end() {
             "ping" => self.ping_all(&mut write).await,
             "publish" => {
-                let mut value = vec![];
-                // One byte over the limit is enough for signing to refuse it.
-                read.take(Record::MAX_VALUE_LEN as u64 + 1)
-                    .read_to_end(&mut value)
-                    .await?;
                 let daemon = self.clone();
 
-                tokio::task::spawn_blocking(move || daemon.publish(&value))
+                tokio::task::spawn_blocking(move || daemon.publish(&input))
                     .await?
                     .map(|seq| seq.to_string())
             }
@@ -269,7 +325,7 @@ impl Daemon {
                 write.write_all(records.as_bytes()).await?;
                 Ok(String::new())
             }
-            other => bail!("unknown command {other:?}"),
+            other => Err(anyhow!("this daemon does not know the command {other:?}")),
         };
         let last = match answer {
             Ok(result) => format!("done {result}\n"),
@@ -312,7 +368,7 @@ impl Daemon {
                 continue;
             }
             let daemon = self.clone();
-            round.spawn(async move { (member.id, patiently(daemon.ping(&member)).await) });
+            round.spawn(async move { (member.id, daemon.ping(&member).await) });
         }
         while let Some(finished) = round.join_next().await {
             let (id, result) = finished?;
@@ -330,10 +386,14 @@ impl Daemon {
     }
 }
 
-async fn patiently<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    timeout(PATIENCE, work)
+async fn in_time<T>(
+    what: &str,
+    limit: Duration,
+    step: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    timeout(limit, step)
         .await
-        .unwrap_or_else(|_| bail!("no answer within {PATIENCE:?}"))
+        .unwrap_or_else(|_| bail!("{what} took over {limit:?}"))
 }
 
 async fn pong(send: &mut SendStream, receive: &mut RecvStream) -> Result<()> {
@@ -342,4 +402,9 @@ async fn pong(send: &mut SendStream, receive: &mut RecvStream) -> Result<()> {
     ensure!(message == PING, "sent something other than a ping");
     send.write_all(&PONG).await?;
     Ok(())
+}
+
+/// Unlike `eprintln!`, does not panic when nobody can read the log any more.
+fn log(line: fmt::Arguments<'_>) {
+    drop(writeln!(std::io::stderr(), "band: {line}"));
 }

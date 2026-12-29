@@ -25,7 +25,6 @@
         {
           default = pkgs.mkShellNoCC {
             packages = [
-              pkgs.cargo-deny
               pkgs.cargo-fuzz
               pkgs.cargo-mutants
               pkgs.lean4

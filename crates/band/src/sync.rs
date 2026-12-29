@@ -4,11 +4,16 @@
 //! then sends the records that the other lacks. Every message is a frame: a
 //! 4-byte big-endian length, then that many bytes. An empty frame ends the
 //! records.
+//!
+//! Version 0 promises records in the one format that `band_core` knows. A new
+//! format needs a new version, so that hosts which cannot read it are never
+//! sent it.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use band_core::{Digest, Record, Registry};
+use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     try_join,
@@ -17,9 +22,9 @@ use tokio::{
 /// Names this protocol and its version when a connection opens.
 pub const ALPN: &[u8] = b"band/sync/0";
 
-/// The most memory that another host's digest can claim, enough for more than
-/// 14,000 members.
-const MAX_DIGEST_LEN: usize = 1 << 20;
+/// The largest band that may sync. Every sync carries a digest of the whole
+/// band each way, so a larger one needs another way to compare.
+pub const MAX_MEMBERS: usize = 1_000;
 
 /// Returns once this host has every record that the other end had to give, and
 /// has written every record that the other end lacked.
@@ -36,9 +41,13 @@ pub async fn exchange(
     let ours = lock(registry).digest().encode();
     let ((), theirs) = try_join!(
         write_frame(&mut send, &ours),
-        read_frame(&mut receive, MAX_DIGEST_LEN),
+        read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)),
     )?;
-    let missing = lock(registry).missing_from(&Digest::decode(&theirs)?);
+    let theirs = Digest::decode(&theirs)?;
+    let mut missing = lock(registry).missing_from(&theirs);
+    // If this link never lets an exchange finish, chance still gets every
+    // record across in the end. A fixed order would starve the last ones.
+    missing.shuffle(&mut rand::rng());
 
     let give = async {
         for record in &missing {
@@ -63,12 +72,10 @@ pub async fn exchange(
     Ok(())
 }
 
-/// A registry is replaced one whole record at a time, so it is sound even
-/// after another thread has panicked while holding the lock.
-pub fn lock(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
-    registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Locks what a panicking thread may have held. Nothing kept behind a lock
+/// here is ever left half changed.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 async fn write_frame(send: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
