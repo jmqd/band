@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +16,8 @@ edition = "2024"
 # The path is for builds inside this workspace. Cargo drops it on publish,
 # so the version is what crates.io resolves.
 band-core = { path = "crates/band-core", version = "0.1.0" }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [workspace.lints.clippy]
 let_underscore_must_use = "warn"

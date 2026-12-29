@@ -1,0 +1,125 @@
+//! What one host knows about every member of its band.
+//!
+//! # State
+//!
+//! For each member, the greatest record seen so far, or none.
+//!
+//! # Steps
+//!
+//! [`Registry::merge`] is the only one. It keeps the greater of two records.
+//! Two hosts sync by swapping a [`Digest`] each and merging what
+//! [`Registry::missing_from`] says the other lacks.
+//!
+//! # Guarantees
+//!
+//! - Every record held was signed by its author, and its author is a member.
+//! - What a host holds for an author never goes back to a lesser version.
+//! - Merging is idempotent, commutative and associative. Records may therefore
+//!   be lost, repeated, delayed or reordered, and hosts that have received the
+//!   same records still hold the same registry.
+//! - After a complete sync, both hosts hold the greater record of the two for
+//!   every author.
+//!
+//! `proofs/` states and proves these over a model of this file.
+
+use std::collections::BTreeMap;
+
+use thiserror::Error;
+
+use crate::record::{HostId, Record, Version};
+
+#[derive(Clone, Debug)]
+pub struct Registry(BTreeMap<HostId, Option<Record>>);
+
+impl Registry {
+    /// Starts with every member known and nothing heard from any of them.
+    pub fn new(members: impl IntoIterator<Item = HostId>) -> Self {
+        Self(members.into_iter().map(|id| (id, None)).collect())
+    }
+
+    /// Keeps `record` if its author is a member and it is greater than the one
+    /// held. Otherwise changes nothing.
+    pub fn merge(&mut self, record: Record) {
+        if let Some(held) = self.0.get_mut(&record.author())
+            && Some(record.version()) > held.as_ref().map(Record::version)
+        {
+            *held = Some(record);
+        }
+    }
+
+    /// Returns the record held for `id`, or `None` if there is none yet or
+    /// `id` is not a member.
+    pub fn get(&self, id: &HostId) -> Option<&Record> {
+        self.0.get(id)?.as_ref()
+    }
+
+    /// Every member in order of ID, with its record if one has arrived.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&HostId, Option<&Record>)> {
+        self.0.iter().map(|(id, record)| (id, record.as_ref()))
+    }
+
+    pub fn digest(&self) -> Digest {
+        Digest(
+            self.iter()
+                .filter_map(|(id, record)| Some((*id, record?.version())))
+                .collect(),
+        )
+    }
+
+    /// Returns the records that would change the registry `digest` describes.
+    pub fn missing_from(&self, digest: &Digest) -> Vec<Record> {
+        self.0
+            .values()
+            .flatten()
+            .filter(|record| Some(&record.version()) > digest.0.get(&record.author()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The versions one host holds, by author: enough for another host to work
+/// out what it lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Digest(BTreeMap<HostId, Version>);
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("a digest of the wrong length")]
+pub struct DigestError;
+
+/// An author, a sequence number and a value hash.
+const ENTRY_LEN: usize = HostId::LEN + 8 + 32;
+
+impl Digest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.0.len() * ENTRY_LEN);
+
+        for (author, version) in &self.0 {
+            bytes.extend(author.as_bytes());
+            bytes.extend(version.seq.to_be_bytes());
+            bytes.extend(version.value_hash);
+        }
+
+        bytes
+    }
+
+    /// Trusts nothing but the length. A digest that misstates what its sender
+    /// holds only changes what that sender gets back.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DigestError> {
+        let (entries, []) = bytes.as_chunks::<ENTRY_LEN>() else {
+            return Err(DigestError);
+        };
+
+        Ok(Self(entries.iter().map(decode_entry).collect()))
+    }
+}
+
+fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Version) {
+    let (author, rest) = entry.split_first_chunk().expect("an entry holds an ID");
+    let (seq, value_hash) = rest.split_first_chunk().expect("an entry holds a number");
+    let version = Version {
+        seq: u64::from_be_bytes(*seq),
+        value_hash: value_hash.try_into().expect("the rest is a hash"),
+    };
+
+    (HostId::from_bytes(*author), version)
+}

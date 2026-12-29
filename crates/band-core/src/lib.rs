@@ -4,6 +4,12 @@
 //! daemon feeds events in and carries out what comes back, which lets all of
 //! it run under deterministic simulation.
 
+mod record;
+mod registry;
+
+pub use record::{DecodeError, HostId, Record, SigningKey, ValueTooLong, Version};
+pub use registry::{Digest, DigestError, Registry};
+
 /// One question and one answer on a fresh stream.
 ///
 /// The messages carry no nonce and no sender: the connection they travel on

@@ -1,0 +1,261 @@
+//! A statement that a host signs about itself.
+//!
+//! An encoded record is its fields end to end, and the signature covers every
+//! byte before it:
+//!
+//! | bytes  | field                                          |
+//! |--------|------------------------------------------------|
+//! | 24     | [`FORMAT`]: the format, its version, algorithm |
+//! | 2592   | the author's public key                        |
+//! | 8      | sequence number, big-endian                    |
+//! | 0–1024 | value                                          |
+//! | 4627   | signature                                      |
+//!
+//! Only the value varies in length, so the total length fixes every field and
+//! a record has exactly one encoding.
+
+use std::{fmt, str::FromStr, sync::Arc};
+
+use aws_lc_rs::{
+    digest::{self, SHA256},
+    signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey},
+};
+use data_encoding::HEXLOWER;
+use thiserror::Error;
+
+/// Opens every record. It names the algorithm so that a second one can be
+/// added, and it keeps a record's signature from passing as one over any
+/// other kind of message.
+const FORMAT: &[u8; 24] = b"band/record/0 ML-DSA-87\n";
+const KEY_LEN: usize = 2592;
+const SEQ_LEN: usize = 8;
+const SIGNATURE_LEN: usize = 4627;
+
+/// Names a host by the hash of its public signing key, so that anyone holding
+/// a record can check which host wrote it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HostId([u8; Self::LEN]);
+
+impl HostId {
+    pub(crate) const LEN: usize = 32;
+
+    fn of(public_key: &[u8; KEY_LEN]) -> Self {
+        let mut hash = digest::Context::new(&SHA256);
+        hash.update(b"band/host/0 ML-DSA-87\n");
+        hash.update(public_key);
+        Self(sha256(hash.finish()))
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Display for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&HEXLOWER.encode(&self.0))
+    }
+}
+
+impl fmt::Debug for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("a host ID is 64 lowercase hex digits")]
+pub struct ParseHostIdError;
+
+impl FromStr for HostId {
+    type Err = ParseHostIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = HEXLOWER
+            .decode(s.as_bytes())
+            .map_err(|_| ParseHostIdError)?;
+
+        bytes.try_into().map(Self).map_err(|_| ParseHostIdError)
+    }
+}
+
+/// Orders the records of one author: the greater version wins everywhere.
+///
+/// The sequence number decides. The hash matters only when an author reuses a
+/// number, as a host restored from an old backup can: it still makes every
+/// host settle on the same one of the two records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub(crate) seq: u64,
+    pub(crate) value_hash: [u8; 32],
+}
+
+impl Version {
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+/// A host's signing key.
+pub struct SigningKey {
+    pair: PqdsaKeyPair,
+    id: HostId,
+}
+
+impl SigningKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed)
+            .expect("every 32-byte seed yields an ML-DSA key");
+        let public_key = pair.public_key().as_ref();
+        let id = HostId::of(public_key.try_into().expect("the key length is fixed"));
+        Self { pair, id }
+    }
+
+    pub fn id(&self) -> HostId {
+        self.id
+    }
+
+    pub fn sign(&self, seq: u64, value: &[u8]) -> Result<Record, ValueTooLong> {
+        if value.len() > Record::MAX_VALUE_LEN {
+            return Err(ValueTooLong(value.len()));
+        }
+
+        let mut bytes = [
+            FORMAT,
+            self.pair.public_key().as_ref(),
+            &seq.to_be_bytes(),
+            value,
+        ]
+        .concat();
+        let signed = bytes.len();
+        bytes.resize(signed + SIGNATURE_LEN, 0);
+        let (message, signature) = bytes.split_at_mut(signed);
+        self.pair
+            .sign(message, signature)
+            .expect("the buffer fits the signature");
+
+        Ok(Record {
+            author: self.id,
+            version: Version {
+                seq,
+                value_hash: sha256(digest::digest(&SHA256, value)),
+            },
+            bytes: bytes.into(),
+        })
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("a value holds at most {max} bytes, and this one is {0}", max = Record::MAX_VALUE_LEN)]
+pub struct ValueTooLong(usize);
+
+/// A record whose signature has been checked. No other kind exists.
+///
+/// A clone shares the bytes.
+#[derive(Clone)]
+pub struct Record {
+    author: HostId,
+    version: Version,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DecodeError {
+    #[error("not a record in a known format")]
+    Format,
+    #[error("a record of the wrong length")]
+    Length,
+    #[error("a record whose signature does not match")]
+    Signature,
+}
+
+/// The fields of an encoded record, before anything vouches for them.
+struct Fields<'a> {
+    signed: &'a [u8],
+    public_key: &'a [u8; KEY_LEN],
+    seq: u64,
+    value: &'a [u8],
+    signature: &'a [u8; SIGNATURE_LEN],
+}
+
+impl<'a> Fields<'a> {
+    fn split(bytes: &'a [u8]) -> Result<Self, DecodeError> {
+        use DecodeError::{Format, Length};
+        let (signed, signature) = bytes.split_last_chunk().ok_or(Length)?;
+        let rest = signed.strip_prefix(FORMAT).ok_or(Format)?;
+        let (public_key, rest) = rest.split_first_chunk().ok_or(Length)?;
+        let (seq, value) = rest.split_first_chunk::<SEQ_LEN>().ok_or(Length)?;
+
+        if value.len() > Record::MAX_VALUE_LEN {
+            return Err(Length);
+        }
+
+        Ok(Self {
+            signed,
+            public_key,
+            seq: u64::from_be_bytes(*seq),
+            value,
+            signature,
+        })
+    }
+}
+
+impl Record {
+    pub const MAX_VALUE_LEN: usize = 1024;
+    pub const MAX_LEN: usize = VALUE_START + Self::MAX_VALUE_LEN + SIGNATURE_LEN;
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let fields = Fields::split(bytes)?;
+        UnparsedPublicKey::new(&ML_DSA_87, fields.public_key)
+            .verify(fields.signed, fields.signature)
+            .map_err(|_| DecodeError::Signature)?;
+
+        Ok(Self {
+            author: HostId::of(fields.public_key),
+            version: Version {
+                seq: fields.seq,
+                value_hash: sha256(digest::digest(&SHA256, fields.value)),
+            },
+            bytes: bytes.into(),
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn author(&self) -> HostId {
+        self.author
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.bytes[VALUE_START..self.bytes.len() - SIGNATURE_LEN]
+    }
+}
+
+const VALUE_START: usize = FORMAT.len() + KEY_LEN + SEQ_LEN;
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("author", &self.author)
+            .field("seq", &self.version.seq)
+            .field("value", &self.value().escape_ascii().to_string())
+            .finish()
+    }
+}
+
+fn sha256(digest: digest::Digest) -> [u8; 32] {
+    digest
+        .as_ref()
+        .try_into()
+        .expect("a SHA-256 digest is 32 bytes")
+}
