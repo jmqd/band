@@ -1,0 +1,33 @@
+[package]
+name = "band-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo-fuzz builds with nightly and its own flags, so this crate stays out of
+# the main workspace.
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+band = { path = "../crates/band" }
+band-core = { path = "../crates/band-core" }
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
+[[bin]]
+name = "decode"
+path = "decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exchange"
+path = "exchange.rs"
+test = false
+doc = false
+bench = false
