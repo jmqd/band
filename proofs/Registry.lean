@@ -1,0 +1,571 @@
+/-!
+# The registry: what it guarantees, and why
+
+A model of `crates/band-core/src/registry.rs` and of a band of hosts that
+gossip. `Registry.merge`, `digest` and `missing` follow the Rust line by line.
+
+The model assumes what the code gets from elsewhere:
+
+* Nobody can forge a signature. A host can therefore receive only records that
+  some host published, though it may receive them late, twice, out of order, or
+  not at all.
+* Admitted hosts follow the protocol.
+
+The hash of a value may collide. The theorems speak of versions, and the last
+one adds that hosts agree on values as well if hashes do not collide.
+-/
+
+set_option autoImplicit false
+
+namespace Band
+
+/-! ## Versions -/
+
+structure Version where
+  seq : Nat
+  hash : Nat
+
+/-- Compares by sequence number, then by hash. `none` stands for a member that
+has not been heard from, and is less than every version, as in Rust. -/
+def Less : Option Version → Option Version → Prop
+  | _, none => False
+  | none, some _ => True
+  | some a, some b => a.seq < b.seq ∨ (a.seq = b.seq ∧ a.hash < b.hash)
+
+/-- `a` is no greater than `b`. -/
+def AtMost (a b : Option Version) : Prop := ¬ Less b a
+
+instance : (a b : Option Version) → Decidable (Less a b)
+  | _, none => .isFalse id
+  | none, some _ => .isTrue trivial
+  | some a, some b =>
+    inferInstanceAs (Decidable (a.seq < b.seq ∨ (a.seq = b.seq ∧ a.hash < b.hash)))
+
+theorem AtMost.refl (a : Option Version) : AtMost a a := by
+  cases a <;> simp [AtMost, Less]
+
+theorem AtMost.trans {a b c : Option Version} (ab : AtMost a b) (bc : AtMost b c) :
+    AtMost a c := by
+  cases a <;> cases b <;> cases c <;> simp_all [AtMost, Less] <;> omega
+
+theorem AtMost.antisymm {a b : Option Version} (ab : AtMost a b) (ba : AtMost b a) : a = b := by
+  cases a <;> cases b <;> simp_all [AtMost, Less]
+  rename_i a b
+  cases a; cases b
+  simp_all; omega
+
+theorem Less.atMost {a b : Option Version} (h : Less a b) : AtMost a b := by
+  cases a <;> cases b <;> simp_all [AtMost, Less] <;> omega
+
+/-! ## One host -/
+
+variable {Host Value : Type} [DecidableEq Host] (hash : Value → Nat)
+
+structure Record (Host Value : Type) where
+  author : Host
+  seq : Nat
+  value : Value
+
+def Record.version (r : Record Host Value) : Version := ⟨r.seq, hash r.value⟩
+
+/-- For each host, the greatest record seen so far, or none. -/
+abbrev Registry (Host Value : Type) := Host → Option (Record Host Value)
+
+def Registry.empty : Registry Host Value := fun _ => none
+
+/-- What a registry's digest says about one author. -/
+def Registry.digest (g : Registry Host Value) (a : Host) : Option Version :=
+  (g a).map (Record.version hash)
+
+/-- Keeps `r` if it is greater than the record held for its author. -/
+def Registry.merge (g : Registry Host Value) (r : Record Host Value) : Registry Host Value :=
+  fun a => if a = r.author ∧ Less (g.digest hash a) (some (r.version hash)) then some r else g a
+
+def Registry.mergeAll (g : Registry Host Value) (rs : List (Record Host Value)) :
+    Registry Host Value :=
+  rs.foldl (Registry.merge hash) g
+
+/-- The records that would change a registry whose digest is `d`. -/
+def Registry.missing (g : Registry Host Value) (members : List Host)
+    (d : Host → Option Version) : List (Record Host Value) :=
+  members.filterMap fun a =>
+    (g a).filter fun r => decide (Less (d r.author) (some (r.version hash)))
+
+/-- Each record is held under its own author. -/
+def Registry.Filed (g : Registry Host Value) : Prop := ∀ a r, g a = some r → r.author = a
+
+section OneHost
+
+variable {g : Registry Host Value} {r : Record Host Value} {rs : List (Record Host Value)}
+
+theorem Registry.merge_filed (h : g.Filed) : (g.merge hash r).Filed := by
+  intro a q hq
+  unfold Registry.merge at hq
+  split at hq
+  · cases hq; rename_i c; exact c.1.symm
+  · exact h a q hq
+
+theorem Registry.digest_merge (a : Host) :
+    (g.merge hash r).digest hash a =
+      if a = r.author ∧ Less (g.digest hash a) (some (r.version hash))
+      then some (r.version hash) else g.digest hash a := by
+  show Option.map _ (if _ then _ else _) = _
+  split <;> rfl
+
+/-- What a host holds never goes back to a lesser version. -/
+theorem Registry.merge_grows (a : Host) :
+    AtMost (g.digest hash a) ((g.merge hash r).digest hash a) := by
+  rw [digest_merge]
+  split
+  · rename_i c; exact c.2.atMost
+  · exact .refl _
+
+/-- After a merge, a host holds the record it was given or a greater one. -/
+theorem Registry.merge_takes :
+    AtMost (some (r.version hash)) ((g.merge hash r).digest hash r.author) := by
+  rw [digest_merge]
+  split
+  · exact .refl _
+  · rename_i c; exact fun less => c ⟨rfl, less⟩
+
+/-- A merge invents nothing: what it leaves was held before or just given. -/
+theorem Registry.merge_only {a : Host} {q : Record Host Value}
+    (h : g.merge hash r a = some q) : g a = some q ∨ (q = r ∧ a = r.author) := by
+  unfold Registry.merge at h
+  split at h
+  · cases h; rename_i c; exact .inr ⟨rfl, c.1⟩
+  · exact .inl h
+
+theorem Registry.mergeAll_filed (h : g.Filed) : (g.mergeAll hash rs).Filed := by
+  induction rs generalizing g with
+  | nil => exact h
+  | cons _ _ ih => exact ih (merge_filed hash h)
+
+theorem Registry.mergeAll_grows (a : Host) :
+    AtMost (g.digest hash a) ((g.mergeAll hash rs).digest hash a) := by
+  induction rs generalizing g with
+  | nil => exact .refl _
+  | cons _ _ ih => exact (merge_grows hash a).trans ih
+
+theorem Registry.mergeAll_takes (h : r ∈ rs) :
+    AtMost (some (r.version hash)) ((g.mergeAll hash rs).digest hash r.author) := by
+  induction rs generalizing g with
+  | nil => cases h
+  | cons q qs ih =>
+    cases h with
+    | head => exact (merge_takes hash).trans (mergeAll_grows hash r.author)
+    | tail _ h => exact ih h
+
+theorem Registry.mergeAll_only {a : Host} {q : Record Host Value}
+    (h : g.mergeAll hash rs a = some q) : g a = some q ∨ (q ∈ rs ∧ a = q.author) := by
+  induction rs generalizing g with
+  | nil => exact .inl h
+  | cons p ps ih =>
+    rcases ih h with h | ⟨h, e⟩
+    · rcases merge_only hash h with h | ⟨h, e⟩
+      · exact .inl h
+      · subst h; exact .inr ⟨.head _, e⟩
+    · exact .inr ⟨.tail _ h, e⟩
+
+/-- **Order and repetition do not matter.** Hosts that start level and receive
+the same set of records end level, whatever order the records came in and
+however many times each one came. -/
+theorem Registry.mergeAll_same_set {qs : List (Record Host Value)}
+    (same : ∀ r, r ∈ rs ↔ r ∈ qs) (a : Host) :
+    (g.mergeAll hash rs).digest hash a = (g.mergeAll hash qs).digest hash a := by
+  have half : ∀ {rs qs : List (Record Host Value)}, (∀ r, r ∈ rs → r ∈ qs) →
+      AtMost ((g.mergeAll hash rs).digest hash a) ((g.mergeAll hash qs).digest hash a) := by
+    intro rs qs sub
+    cases held : g.mergeAll hash rs a with
+    | none => simp [Registry.digest, held, AtMost, Less]
+    | some r =>
+      have e : (g.mergeAll hash rs).digest hash a = some (r.version hash) := by
+        simp [Registry.digest, held]
+      rw [e]
+      rcases mergeAll_only hash held with h | ⟨h, rfl⟩
+      · have : g.digest hash a = some (r.version hash) := by simp [Registry.digest, h]
+        rw [← this]; exact mergeAll_grows hash a
+      · exact mergeAll_takes hash (sub r h)
+  exact (half fun r => (same r).1).antisymm (half fun r => (same r).2)
+
+/-- **A complete sync loses nothing.** A host that merges what another says it
+is missing ends up holding, for every member, at least what the other holds. -/
+theorem Registry.sync_complete {f : Registry Host Value} {members : List Host}
+    (filed : f.Filed) (all : ∀ a, f a ≠ none → a ∈ members) (a : Host) :
+    AtMost (f.digest hash a)
+      ((g.mergeAll hash (f.missing hash members (g.digest hash))).digest hash a) := by
+  cases held : f a with
+  | none => simp [Registry.digest, held, AtMost, Less]
+  | some r =>
+    have e : f.digest hash a = some (r.version hash) := by simp [Registry.digest, held]
+    have own : r.author = a := filed a r held
+    rw [e]
+    by_cases c : Less (g.digest hash r.author) (some (r.version hash))
+    · have : r ∈ f.missing hash members (g.digest hash) := by
+        refine List.mem_filterMap.2 ⟨a, all a (by simp [held]), ?_⟩
+        simp [held, Option.filter, c]
+      have := mergeAll_takes hash (g := g) this
+      rwa [own] at this
+    · rw [own] at c
+      exact AtMost.trans c (mergeAll_grows hash a)
+
+omit [DecidableEq Host] in
+theorem Registry.missing_held {f : Registry Host Value} {members : List Host}
+    {d : Host → Option Version} (h : r ∈ f.missing hash members d) : ∃ a, f a = some r := by
+  obtain ⟨a, _, h⟩ := List.mem_filterMap.1 h
+  refine ⟨a, ?_⟩
+  cases held : f a with
+  | none => simp [held] at h
+  | some q => simp [held, Option.filter] at h; rw [h.2]
+
+end OneHost
+
+/-! ## A band of hosts -/
+
+structure Band (Host Value : Type) where
+  /-- What each running daemon holds in memory. -/
+  registry : Host → Registry Host Value
+  /-- The one record that each host keeps on disk: its own latest. -/
+  disk : Host → Option (Record Host Value)
+  published : List (Record Host Value)
+
+def update {β : Type} (f : Host → β) (h : Host) (b : β) : Host → β :=
+  fun x => if x = h then b else f x
+
+def Band.start : Band Host Value := ⟨fun _ => .empty, fun _ => none, []⟩
+
+/-- The sequence number that `h` gives its next record. -/
+def Band.nextSeq (b : Band Host Value) (h : Host) : Nat :=
+  match b.registry h h with
+  | none => 1
+  | some r => r.seq + 1
+
+/-- The registry a daemon starts with. -/
+def Band.fromDisk (b : Band Host Value) (h : Host) : Registry Host Value :=
+  match b.disk h with
+  | none => .empty
+  | some r => Registry.empty.merge hash r
+
+/-- Everything that can happen. A sync is a run of `receive` steps. The network
+chooses which published records arrive, where, when and how often. -/
+inductive Step : Band Host Value → Band Host Value → Prop
+  | publish (b h r) : r.author = h → r.seq = b.nextSeq h →
+      Step b { registry := update b.registry h ((b.registry h).merge hash r)
+               disk := update b.disk h (some r)
+               published := r :: b.published }
+  | receive (b h r) : r ∈ b.published →
+      Step b { b with registry := update b.registry h ((b.registry h).merge hash r) }
+  | crash (b h) :
+      Step b { b with registry := update b.registry h (b.fromDisk hash h) }
+
+inductive Reachable : Band Host Value → Prop
+  | start : Reachable .start
+  | step {b c} : Reachable b → Step hash b c → Reachable c
+
+/-- What holds in every band that can arise. -/
+structure Sound (b : Band Host Value) : Prop where
+  filed : ∀ h, (b.registry h).Filed
+  /-- No host holds a record that its author did not publish. -/
+  genuine : ∀ h a r, b.registry h a = some r → r ∈ b.published
+  /-- A host's disk holds a record of its own, which it did publish. -/
+  own : ∀ h r, b.disk h = some r → r.author = h ∧ r ∈ b.published
+  /-- No record a host ever published is greater than the one on its disk. -/
+  latest : ∀ r, r ∈ b.published →
+    AtMost (some (r.version hash)) ((b.disk r.author).map (Record.version hash))
+  /-- A running host always holds its own latest record. -/
+  remembers : ∀ h, (b.disk h).map (Record.version hash) = (b.registry h).digest hash h
+  /-- No host has given two records the same number. -/
+  unique : ∀ r q, r ∈ b.published → q ∈ b.published →
+    r.author = q.author → r.seq = q.seq → r = q
+
+omit [DecidableEq Host] in
+theorem Sound.start : Sound hash (Band.start : Band Host Value) := by
+  constructor <;> simp [Band.start, Registry.Filed, Registry.empty, Registry.digest]
+
+variable {hash}
+
+omit [DecidableEq Host] in
+/-- A record that an author has published is no greater than what the author
+itself holds. -/
+theorem Sound.author_ahead {b : Band Host Value} (s : Sound hash b) {r : Record Host Value}
+    (h : r ∈ b.published) :
+    AtMost (some (r.version hash)) ((b.registry r.author).digest hash r.author) := by
+  rw [← s.remembers]; exact s.latest r h
+
+omit [DecidableEq Host] in
+/-- The next number is greater than every number the host has used. -/
+theorem Sound.next_is_new {b : Band Host Value} (s : Sound hash b) {r : Record Host Value}
+    (h : r ∈ b.published) : r.seq < b.nextSeq r.author := by
+  have ahead := s.author_ahead h
+  unfold Band.nextSeq
+  cases held : b.registry r.author r.author with
+  | none => simp [Registry.digest, held, AtMost, Less] at ahead
+  | some q =>
+    simp [Registry.digest, held, AtMost, Less, Record.version] at ahead ⊢
+    omega
+
+theorem Sound.receive {b : Band Host Value} (s : Sound hash b) (h : Host)
+    {r : Record Host Value} (known : r ∈ b.published) :
+    Sound hash { b with registry := update b.registry h ((b.registry h).merge hash r) } where
+  filed x := by
+    simp only [update]; split
+    · exact Registry.merge_filed hash (s.filed h)
+    · exact s.filed x
+  genuine x a q held := by
+    simp only [update] at held; split at held
+    · rcases Registry.merge_only hash held with held | ⟨rfl, _⟩
+      · exact s.genuine h a q held
+      · exact known
+    · exact s.genuine x a q held
+  own := s.own
+  latest := s.latest
+  remembers x := by
+    simp only [update]; split
+    · subst x
+      rw [Registry.digest_merge, s.remembers]
+      split
+      · rename_i c
+        have ahead := s.author_ahead known
+        rw [← c.1] at ahead
+        exact absurd c.2 ahead
+      · rfl
+    · exact s.remembers x
+  unique := s.unique
+
+theorem Sound.publish {b : Band Host Value} (s : Sound hash b) {h : Host}
+    {r : Record Host Value} (own : r.author = h) (next : r.seq = b.nextSeq h) :
+    Sound hash { registry := update b.registry h ((b.registry h).merge hash r)
+                 disk := update b.disk h (some r)
+                 published := r :: b.published } := by
+  subst own
+  have newer : Less ((b.registry r.author).digest hash r.author) (some (r.version hash)) := by
+    unfold Band.nextSeq at next
+    unfold Registry.digest
+    split at next <;> simp_all [Less, Record.version]
+  constructor
+  · intro x
+    simp only [update]; split
+    · exact Registry.merge_filed hash (s.filed _)
+    · exact s.filed x
+  · intro x a q held
+    simp only [update] at held; split at held
+    · rcases Registry.merge_only hash held with held | ⟨rfl, _⟩
+      · exact .tail _ (s.genuine _ a q held)
+      · exact .head _
+    · exact .tail _ (s.genuine x a q held)
+  · intro x q held
+    simp only [update] at held; split at held
+    · cases held; rename_i e; exact ⟨e.symm, .head _⟩
+    · exact ⟨(s.own x q held).1, .tail _ (s.own x q held).2⟩
+  · intro q known
+    simp only [update]; split
+    · rename_i e
+      cases known with
+      | head => exact .refl _
+      | tail _ known =>
+        have := s.author_ahead known
+        rw [e] at this
+        exact this.trans newer.atMost
+    · rename_i e
+      cases known with
+      | head => exact absurd rfl e
+      | tail _ known => exact s.latest q known
+  · intro x
+    simp only [update]; split
+    · subst x
+      rw [Registry.digest_merge, ite_eq_left ⟨rfl, newer⟩]; rfl
+    · exact s.remembers x
+  · intro p q hp hq author seq
+    cases hp with
+    | head =>
+      cases hq with
+      | head => rfl
+      | tail _ hq =>
+        have := s.next_is_new hq
+        rw [← author, ← next, seq] at this
+        exact absurd this (Nat.lt_irrefl _)
+    | tail _ hp =>
+      cases hq with
+      | head =>
+        have := s.next_is_new hp
+        rw [author, ← next, seq] at this
+        exact absurd this (Nat.lt_irrefl _)
+      | tail _ hq => exact s.unique p q hp hq author seq
+
+theorem Sound.crash {b : Band Host Value} (s : Sound hash b) (h : Host) :
+    Sound hash { b with registry := update b.registry h (b.fromDisk hash h) } := by
+  have holds : ∀ a q, b.fromDisk hash h a = some q → b.disk h = some q ∧ a = h := by
+    intro a q held
+    cases disk : b.disk h with
+    | none => simp [Band.fromDisk, disk, Registry.empty] at held
+    | some r =>
+      simp only [Band.fromDisk, disk] at held
+      rcases Registry.merge_only hash held with held | ⟨rfl, e⟩
+      · cases held
+      · exact ⟨rfl, e.trans (s.own h _ disk).1⟩
+  constructor
+  · intro x a q held
+    simp only [update] at held; split at held
+    · obtain ⟨disk, rfl⟩ := holds a q held
+      exact (s.own _ q disk).1
+    · exact s.filed x a q held
+  · intro x a q held
+    simp only [update] at held; split at held
+    · exact (s.own h q (holds a q held).1).2
+    · exact s.genuine x a q held
+  · exact s.own
+  · exact s.latest
+  · intro x
+    simp only [update]; split
+    · subst x
+      unfold Band.fromDisk
+      split
+      · rename_i disk; simp [disk, Registry.digest, Registry.empty]
+      · rename_i r disk
+        rw [Registry.digest_merge, ite_eq_left ⟨(s.own _ r disk).1.symm, trivial⟩, disk]; rfl
+    · exact s.remembers x
+  · exact s.unique
+
+theorem Sound.step {b c : Band Host Value} (s : Sound hash b) (t : Step hash b c) :
+    Sound hash c := by
+  cases t with
+  | publish h r own next => exact s.publish own next
+  | receive h r known => exact s.receive h known
+  | crash h => exact s.crash h
+
+/-- **Safety.** Whatever the network does and whoever crashes, every host holds
+only genuine records, no number is used twice, and no author falls behind
+itself. -/
+theorem Reachable.sound {b : Band Host Value} (h : Reachable hash b) : Sound hash b := by
+  induction h with
+  | start => exact .start hash
+  | step _ t ih => exact ih.step t
+
+/-! ## Agreement -/
+
+/-- What `y` holds after it merges everything that `x` says it is missing. -/
+def Registry.learn (hash : Value → Nat) (members : List Host) (y x : Registry Host Value) :
+    Registry Host Value :=
+  y.mergeAll hash (x.missing hash members (y.digest hash))
+
+/-- **A complete sync levels both hosts**, whatever has happened to them
+before. In particular it does so after one of them was restored from an old
+backup and gave a number to a second record. -/
+theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
+    {x y : Registry Host Value} (fx : x.Filed) (fy : y.Filed) (a : Host) :
+    (x.learn hash members y).digest hash a = (y.learn hash members x).digest hash a := by
+  have half : ∀ {x y : Registry Host Value}, x.Filed → y.Filed →
+      AtMost ((x.learn hash members y).digest hash a) ((y.learn hash members x).digest hash a) := by
+    intro x y fx fy
+    have gives := sync_complete hash (g := y) fx (fun a _ => all a) a
+    cases held : x.learn hash members y a with
+    | none => simp [Registry.digest, held, AtMost, Less]
+    | some r =>
+      have e : (x.learn hash members y).digest hash a = some (r.version hash) := by
+        simp [Registry.digest, held]
+      rw [e]
+      rcases mergeAll_only hash held with h | ⟨h, rfl⟩
+      · have : x.digest hash a = some (r.version hash) := by simp [Registry.digest, h]
+        rwa [this] at gives
+      · obtain ⟨c, h⟩ := missing_held hash h
+        have grows := mergeAll_grows hash (g := y)
+          (rs := x.missing hash members (y.digest hash)) r.author
+        rw [← fy c r h] at h
+        have : y.digest hash r.author = some (r.version hash) := by simp [Registry.digest, h]
+        rwa [this] at grows
+  exact (half fx fy).antisymm (half fy fx)
+
+/-- A band where nobody publishes and nobody crashes. `knows h a` says that
+news of `a` has had a way to reach `h`: a chain of complete syncs that starts
+at `a`. Everything else the network does along the way is allowed. -/
+inductive Quiet (hash : Value → Nat) (members : List Host) (b : Band Host Value) :
+    Band Host Value → (Host → Host → Prop) → Prop
+  | start : Quiet hash members b b (fun h a => h = a)
+  | receive {c knows} (h r) : Quiet hash members b c knows → r ∈ c.published →
+      Quiet hash members b
+        { c with registry := update c.registry h ((c.registry h).merge hash r) } knows
+  | sync {c knows} (x y) : Quiet hash members b c knows →
+      Quiet hash members b
+        { c with registry := update c.registry y ((c.registry y).learn hash members (c.registry x)) }
+        (fun h a => knows h a ∨ (h = y ∧ knows x a))
+
+theorem Sound.learn {b : Band Host Value} (s : Sound hash b) (h : Host)
+    {rs : List (Record Host Value)} (known : ∀ r, r ∈ rs → r ∈ b.published) :
+    Sound hash { b with registry := update b.registry h ((b.registry h).mergeAll hash rs) } := by
+  induction rs generalizing b with
+  | nil =>
+    have : update b.registry h (b.registry h) = b.registry := by
+      funext x; unfold update; split <;> simp_all
+    simpa [Registry.mergeAll, this] using s
+  | cons r rs ih =>
+    have := ih (s.receive h (known r (.head _))) fun q hq => known q (.tail _ hq)
+    have twice : ∀ g g' : Registry Host Value,
+        update (update b.registry h g) h g' = update b.registry h g' := by
+      intro g g'; funext x; unfold update; split <;> rfl
+    simpa [twice, update, Registry.mergeAll] using this
+
+/-- **Agreement.** Once publishing stops, every host that news of `a` has had a
+way to reach holds the latest record that `a` published. -/
+theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
+    {b c : Band Host Value} {knows : Host → Host → Prop}
+    (s : Sound hash b) (q : Quiet hash members b c knows) (h a : Host) (k : knows h a) :
+    (c.registry h).digest hash a = (b.disk a).map (Record.version hash) := by
+  have main : Sound hash c ∧ c.disk = b.disk ∧ ∀ h a, knows h a →
+      AtMost ((b.disk a).map (Record.version hash)) ((c.registry h).digest hash a) := by
+    clear k h a
+    induction q with
+    | start =>
+      refine ⟨s, rfl, fun h a e => ?_⟩
+      subst e; rw [s.remembers]; exact .refl _
+    | receive x r _ known ih =>
+      obtain ⟨sc, disk, ih⟩ := ih
+      refine ⟨sc.receive x known, disk, fun h a k => (ih h a k).trans ?_⟩
+      simp only [update]; split
+      · subst h; exact Registry.merge_grows hash a
+      · exact .refl _
+    | @sync c _ x y _ ih =>
+      obtain ⟨sc, disk, ih⟩ := ih
+      have known : ∀ r, r ∈ (c.registry x).missing hash members ((c.registry y).digest hash) →
+          r ∈ c.published := fun r hr => by
+        obtain ⟨a, held⟩ := Registry.missing_held hash hr
+        exact sc.genuine x a r held
+      refine ⟨sc.learn y known, disk, fun h a k => ?_⟩
+      simp only [update]
+      rcases k with k | ⟨rfl, k⟩
+      · refine (ih h a k).trans ?_
+        split
+        · subst h; exact Registry.mergeAll_grows hash a
+        · exact .refl _
+      · rw [ite_eq_left rfl]
+        exact (ih x a k).trans
+          (Registry.sync_complete hash (sc.filed x) (fun a _ => all a) a)
+  obtain ⟨sc, disk, main⟩ := main
+  refine AtMost.antisymm ?_ (main h a k)
+  cases held : c.registry h a with
+  | none => simp [Registry.digest, held, AtMost, Less]
+  | some r =>
+    have latest := sc.latest r (sc.genuine h a r held)
+    rw [sc.filed h a r held, disk] at latest
+    simpa [Registry.digest, held] using latest
+
+omit [DecidableEq Host] in
+/-- **Agreement on values.** If hashes do not collide, hosts with the same
+version hold the same record. -/
+theorem Registry.same_record {f g : Registry Host Value} (ff : f.Filed) (fg : g.Filed)
+    (injective : ∀ v w, hash v = hash w → v = w) {a : Host}
+    (same : f.digest hash a = g.digest hash a) : f a = g a := by
+  unfold Registry.digest at same
+  cases hf : f a with
+  | none => cases hg : g a <;> simp_all
+  | some r =>
+    cases hg : g a with
+    | none => simp_all
+    | some q =>
+      have author := (ff a r hf).trans (fg a q hg).symm
+      simp only [hf, hg, Option.map_some, Option.some.injEq, Record.version,
+        Version.mk.injEq] at same
+      cases r; cases q
+      simp_all
+      exact injective _ _ same.2
+
+end Band
