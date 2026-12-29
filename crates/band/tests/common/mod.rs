@@ -8,11 +8,19 @@ use std::{
     net::UdpSocket,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU16, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use tempfile::TempDir;
+
+/// How long anything may take before a test gives up on it.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Host {
     pub home: PathBuf,
@@ -36,22 +44,32 @@ pub fn band() -> Command {
 }
 
 pub fn hosts<const N: usize>(dir: &TempDir) -> [Host; N] {
-    // Hold every port until all are chosen, so that no two hosts share one.
-    let ports: [UdpSocket; N] =
-        std::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").expect("a free UDP port"));
-
     std::array::from_fn(|n| {
         let home = dir.path().join(n.to_string());
         let init = band().arg("init").arg("--home").arg(&home).output();
         let init = init.expect("band init runs");
         assert!(init.status.success(), "{init:?}");
-        let address = ports[n].local_addr().expect("a bound address");
 
         Host {
             home,
-            line: format!("{} {address}", stdout(&init).trim()),
+            line: format!("{} 127.0.0.1:{}", stdout(&init).trim(), free_port()),
         }
     })
+}
+
+/// Returns a port that no other test gets. It is below the range that systems
+/// hand out by themselves, so nobody takes it before the daemon does.
+fn free_port() -> u16 {
+    static NEXT: LazyLock<AtomicU16> =
+        LazyLock::new(|| AtomicU16::new(rand::random_range(10_000..25_000)));
+
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 pub fn members(dir: &TempDir, name: &str, hosts: &[&Host]) -> PathBuf {
@@ -131,8 +149,22 @@ impl Host {
         command
     }
 
+    /// Runs a command to its end, and fails if the daemon never answers it.
     pub fn ask(&self, name: &str, input: &[&str]) -> Output {
-        self.command(name, input).output().expect("band runs")
+        let mut command = self.command(name, input);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().expect("band runs");
+        let pid = child.id().to_string();
+        let (done, output) = mpsc::channel();
+        thread::spawn(move || done.send(child.wait_with_output()));
+
+        match output.recv_timeout(PATIENCE) {
+            Ok(output) => output.expect("the command can be waited for"),
+            Err(_) => {
+                drop(Command::new("kill").arg(pid).status());
+                panic!("`band {name}` got no answer")
+            }
+        }
     }
 
     /// Publishes `value` and returns its sequence number.
@@ -162,7 +194,7 @@ impl Host {
 }
 
 pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PATIENCE;
 
     loop {
         if let Some(done) = attempt() {

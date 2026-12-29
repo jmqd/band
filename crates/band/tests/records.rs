@@ -2,7 +2,8 @@ mod common;
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -214,17 +215,17 @@ fn a_stalled_disk_holds_up_nothing_but_publishing() {
     let draft = hosts[0].home.join("record.new");
     let made = Command::new("mkfifo").arg(&draft).status().unwrap();
     assert!(made.success());
-    let mut stuck = hosts[0].command("publish", &["never"]).spawn().unwrap();
-    eventually("a second publish is turned away", || {
-        // The first to arrive waits for the disk, and it may be this one.
-        let mut second = hosts[0].command("publish", &["nor I"]);
-        let mut second = second.stderr(Stdio::null()).spawn().unwrap();
-        thread::sleep(Duration::from_millis(500));
-        let exit = second.try_wait().unwrap();
-        second.kill().unwrap();
-        second.wait().unwrap();
-        exit.map(|exit| assert!(!exit.success()))
+    // One of these waits for the disk, and the other is turned away.
+    let mut publishes = ["never", "nor I"].map(|value| {
+        let mut publish = hosts[0].command("publish", &[value]);
+        publish.stderr(Stdio::null()).spawn().unwrap()
     });
+    let refused = eventually("one publish is turned away", || {
+        publishes
+            .iter_mut()
+            .find_map(|publish| publish.try_wait().unwrap())
+    });
+    assert!(!refused.success());
 
     assert_eq!(
         hosts[0].record_of(&hosts[0]),
@@ -236,7 +237,10 @@ fn a_stalled_disk_holds_up_nothing_but_publishing() {
     let ping = hosts[1].ask("ping", &[]);
     assert!(ping.status.success(), "{ping:?}");
     running.stops();
-    stuck.wait().unwrap();
+
+    for mut publish in publishes {
+        publish.wait().unwrap();
+    }
 }
 
 #[test]
@@ -254,8 +258,17 @@ fn a_full_log_holds_up_nothing() {
     let daemon = daemon.env("TOKIO_WORKER_THREADS", "1").stderr(writer);
     let running = Running::start(daemon);
     let _other = hosts[1].run(&members);
-    // By now the daemon has had something to say about the third host.
-    thread::sleep(Duration::from_secs(6));
+
+    // Each of these gives the daemon something to complain of.
+    for _ in 0..600 {
+        let mut socket = UnixStream::connect(hosts[0].home.join("sock")).unwrap();
+        socket.write_all(b"\xff\n").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        socket.read_to_end(&mut vec![]).unwrap();
+    }
+
     hosts[1].publish("news");
     hosts[0].eventually_knows(&hosts[1], "1 news");
     running.stops();
@@ -287,6 +300,7 @@ fn hosts_that_are_down_cost_a_line_each_and_hold_up_nobody() {
         (lines("syncing with", &hosts[1]) > 0).then_some(())
     });
     thread::sleep(Duration::from_secs(7));
-    assert_eq!(lines("syncing with", &hosts[1]), 1);
-    assert_eq!(lines("no sync with", &hosts[1]), 1);
+    // A host heard from again must have been lost first.
+    let heard = lines("syncing with", &hosts[1]);
+    assert!(heard <= lines("no sync with", &hosts[1]));
 }

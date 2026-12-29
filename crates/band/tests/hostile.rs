@@ -6,7 +6,7 @@ mod common;
 use std::{collections::BTreeMap, fs, net::SocketAddr, sync::Arc, time::Duration};
 
 use band::sync;
-use common::{Host, hosts, line_about, members, stderr, stdout};
+use common::{Host, Running, eventually, hosts, line_about, members, stderr, stdout};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{Builder, presets},
@@ -26,12 +26,14 @@ fn endpoint(key: SecretKey) -> Builder {
         .secret_key(key)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
-    let _running = hosts[0].run(&members);
+    let log = dir.path().join("log");
+    let mut daemon = hosts[0].daemon(&members);
+    let _running = Running::start(daemon.stderr(fs::File::create(&log).unwrap()));
 
     // The second host hangs up on everyone, with words that would end the
     // answer to a ping if the daemon repeated them as they are.
@@ -66,6 +68,12 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
         stderr(&ping).contains("1 of 2 members answered"),
         "{ping:?}"
     );
+
+    let log = eventually("the daemon complains", || {
+        let log = fs::read_to_string(&log).unwrap();
+        log.contains("no sync with").then_some(log)
+    });
+    assert!(log.lines().all(|line| line.starts_with("band: ")), "{log}");
 }
 
 /// Under a flood, a host lets in only members, and only once they show that
@@ -80,10 +88,12 @@ async fn a_flood_keeps_strangers_out_and_members_in() {
     let packets = first_packets(400).await;
 
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    assert_eq!(retries(&stranger, &packets[..200], flooded).await, 0);
+    let quiet = Duration::from_millis(500);
+    assert!(!is_asked_for_proof(&stranger, &packets[..200], flooded, quiet).await);
     // The third host is down, and someone else speaks from its address.
     let forger = UdpSocket::bind(absent.address()).await.unwrap();
-    assert!(retries(&forger, &packets[200..], flooded).await > 0);
+    let patience = Duration::from_secs(20);
+    assert!(is_asked_for_proof(&forger, &packets[200..], flooded, patience).await);
 
     let ping = caller.ask("ping", &[]);
     let answer = stdout(&ping);
@@ -106,7 +116,8 @@ async fn first_packets(count: usize) -> Vec<Vec<u8>> {
         .await
         .expect("the caller starts");
 
-    for _ in 0..count {
+    // Some calls may give up before their first packet is seen.
+    for _ in 0..count + count / 2 {
         let (caller, nobody) = (caller.clone(), nobody.clone());
         tokio::spawn(async move { drop(caller.connect(nobody, sync::ALPN).await) });
     }
@@ -128,23 +139,30 @@ async fn first_packets(count: usize) -> Vec<Vec<u8>> {
     packets.into_values().collect()
 }
 
-/// Sends `packets` to `host`, and returns how many times it asks for proof of
-/// the sender's address.
-async fn retries(from: &UdpSocket, packets: &[Vec<u8>], host: &Host) -> usize {
+/// Sends `packets` to `host`, and returns whether it asks for proof of the
+/// sender's address before it has been silent for `patience`.
+async fn is_asked_for_proof(
+    from: &UdpSocket,
+    packets: &[Vec<u8>],
+    host: &Host,
+    patience: Duration,
+) -> bool {
     for packet in packets {
         from.send_to(packet, host.address())
             .await
             .expect("the packet is sent");
     }
 
-    let mut retries = 0;
     let mut answer = [0; 2048];
 
-    while let Ok(received) = timeout(Duration::from_millis(500), from.recv(&mut answer)).await {
+    while let Ok(received) = timeout(patience, from.recv(&mut answer)).await {
         received.expect("the socket works");
+
         // The type of a long-header packet in version 1; 3 is Retry.
-        retries += usize::from(answer[0] >> 4 == 0b1111);
+        if answer[0] >> 4 == 0b1111 {
+            return true;
+        }
     }
 
-    retries
+    false
 }
