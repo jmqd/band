@@ -42,7 +42,7 @@ impl HostId {
         Self(sha256(&[b"band/host/0 ML-DSA-87\n", public_key]))
     }
 
-    pub(crate) const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+    pub(crate) fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
         Self(bytes)
     }
 

@@ -29,11 +29,10 @@ impl Home {
     /// Returns this host's keys, creating them on first use. Once this
     /// returns, they survive a power cut.
     pub fn init(&self) -> Result<Keys> {
-        match DirBuilder::new().mode(0o700).create(&self.0) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-                return Err(e).with_context(|| format!("cannot create {}", self.0.display()));
-            }
-            _ => {}
+        if let Err(e) = DirBuilder::new().mode(0o700).create(&self.0)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(e).with_context(|| format!("cannot create {}", self.0.display()));
         }
 
         let dir = fs::canonicalize(&self.0)
@@ -48,6 +47,9 @@ impl Home {
                 self.write(&path, &rand::random::<[u8; 32]>())?;
             }
         }
+
+        // An earlier call may have died just before it did this.
+        sync_directory(&self.0)?;
 
         self.keys()
     }
@@ -176,11 +178,10 @@ impl ClaimedHome {
     pub fn listen(&self) -> Result<UnixListener> {
         let path = self.home.socket_path();
 
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot replace {}", path.display()));
-            }
-            _ => {}
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("cannot replace {}", path.display()));
         }
 
         UnixListener::bind(&path).with_context(|| format!("cannot listen on {}", path.display()))
