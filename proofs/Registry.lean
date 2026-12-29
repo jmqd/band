@@ -2,14 +2,15 @@
 # The registry: what it guarantees, and why
 
 A model of `crates/band-core/src/registry.rs` and of a band of hosts that
-gossip. `Registry.merge`, `digest` and `missing` follow the Rust line by line.
+gossip. `Registry.merge`, `digest` and `missingFrom` follow the Rust, except
+that every host here is a member.
 
 The model assumes what the code gets from elsewhere:
 
 * Nobody can forge a signature. A host can therefore receive only records that
   some host published, though it may receive them late, twice, out of order, or
   not at all.
-* Admitted hosts follow the protocol.
+* Admitted hosts follow the protocol, and their disks survive a crash.
 
 The hash of a value may collide. The theorems speak of versions, and the last
 one adds that hosts agree on values as well if hashes do not collide.
@@ -23,14 +24,14 @@ namespace Band
 
 structure Version where
   seq : Nat
-  hash : Nat
+  valueHash : Nat
 
 /-- Compares by sequence number, then by hash. `none` stands for a member that
 has not been heard from, and is less than every version, as in Rust. -/
 def Less : Option Version → Option Version → Prop
   | _, none => False
   | none, some _ => True
-  | some a, some b => a.seq < b.seq ∨ (a.seq = b.seq ∧ a.hash < b.hash)
+  | some a, some b => a.seq < b.seq ∨ (a.seq = b.seq ∧ a.valueHash < b.valueHash)
 
 /-- `a` is no greater than `b`. -/
 def AtMost (a b : Option Version) : Prop := ¬ Less b a
@@ -39,7 +40,7 @@ instance : (a b : Option Version) → Decidable (Less a b)
   | _, none => .isFalse id
   | none, some _ => .isTrue trivial
   | some a, some b =>
-    inferInstanceAs (Decidable (a.seq < b.seq ∨ (a.seq = b.seq ∧ a.hash < b.hash)))
+    inferInstanceAs (Decidable (a.seq < b.seq ∨ (a.seq = b.seq ∧ a.valueHash < b.valueHash)))
 
 theorem AtMost.refl (a : Option Version) : AtMost a a := by
   cases a <;> simp [AtMost, Less]
@@ -86,7 +87,7 @@ def Registry.mergeAll (g : Registry Host Value) (rs : List (Record Host Value)) 
   rs.foldl (Registry.merge hash) g
 
 /-- The records that would change a registry whose digest is `d`. -/
-def Registry.missing (g : Registry Host Value) (members : List Host)
+def Registry.missingFrom (g : Registry Host Value) (members : List Host)
     (d : Host → Option Version) : List (Record Host Value) :=
   members.filterMap fun a =>
     (g a).filter fun r => decide (Less (d r.author) (some (r.version hash)))
@@ -188,30 +189,38 @@ theorem Registry.mergeAll_same_set {qs : List (Record Host Value)}
       · exact mergeAll_takes hash (sub r h)
   exact (half fun r => (same r).1).antisymm (half fun r => (same r).2)
 
+/-- `d` is a digest that `g` has sent at some time. Since then `g` may have
+taken in other records. -/
+def Registry.Sent (g : Registry Host Value) (d : Host → Option Version) : Prop :=
+  ∀ a, AtMost (d a) (g.digest hash a)
+
 /-- **A complete sync loses nothing.** A host that merges what another says it
-is missing ends up holding, for every member, at least what the other holds. -/
+is missing ends up holding, for every member, at least what the other holds.
+That is so even if its digest was out of date by then, because other syncs were
+running. -/
 theorem Registry.sync_complete {f : Registry Host Value} {members : List Host}
+    {d : Host → Option Version} (sent : g.Sent hash d)
     (filed : f.Filed) (all : ∀ a, f a ≠ none → a ∈ members) (a : Host) :
     AtMost (f.digest hash a)
-      ((g.mergeAll hash (f.missing hash members (g.digest hash))).digest hash a) := by
+      ((g.mergeAll hash (f.missingFrom hash members d)).digest hash a) := by
   cases held : f a with
   | none => simp [Registry.digest, held, AtMost, Less]
   | some r =>
     have e : f.digest hash a = some (r.version hash) := by simp [Registry.digest, held]
     have own : r.author = a := filed a r held
     rw [e]
-    by_cases c : Less (g.digest hash r.author) (some (r.version hash))
-    · have : r ∈ f.missing hash members (g.digest hash) := by
+    by_cases c : Less (d r.author) (some (r.version hash))
+    · have : r ∈ f.missingFrom hash members d := by
         refine List.mem_filterMap.2 ⟨a, all a (by simp [held]), ?_⟩
         simp [held, Option.filter, c]
       have := mergeAll_takes hash (g := g) this
       rwa [own] at this
     · rw [own] at c
-      exact AtMost.trans c (mergeAll_grows hash a)
+      exact (AtMost.trans c (sent a)).trans (mergeAll_grows hash a)
 
 omit [DecidableEq Host] in
-theorem Registry.missing_held {f : Registry Host Value} {members : List Host}
-    {d : Host → Option Version} (h : r ∈ f.missing hash members d) : ∃ a, f a = some r := by
+theorem Registry.missingFrom_held {f : Registry Host Value} {members : List Host}
+    {d : Host → Option Version} (h : r ∈ f.missingFrom hash members d) : ∃ a, f a = some r := by
   obtain ⟨a, _, h⟩ := List.mem_filterMap.1 h
   refine ⟨a, ?_⟩
   cases held : f a with
@@ -443,37 +452,41 @@ theorem Reachable.sound {b : Band Host Value} (h : Reachable hash b) : Sound has
 
 /-! ## Agreement -/
 
-/-- What `y` holds after it merges everything that `x` says it is missing. -/
-def Registry.learn (hash : Value → Nat) (members : List Host) (y x : Registry Host Value) :
-    Registry Host Value :=
-  y.mergeAll hash (x.missing hash members (y.digest hash))
+/-- What `y` holds after it merges everything that `x` holds and digest `d`
+lacks. -/
+def Registry.learn (hash : Value → Nat) (members : List Host) (y x : Registry Host Value)
+    (d : Host → Option Version) : Registry Host Value :=
+  y.mergeAll hash (x.missingFrom hash members d)
 
 /-- **A complete sync levels both hosts**, whatever has happened to them
 before. In particular it does so after one of them was restored from an old
 backup and gave a number to a second record. -/
 theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
-    {x y : Registry Host Value} (fx : x.Filed) (fy : y.Filed) (a : Host) :
-    (x.learn hash members y).digest hash a = (y.learn hash members x).digest hash a := by
-  have half : ∀ {x y : Registry Host Value}, x.Filed → y.Filed →
-      AtMost ((x.learn hash members y).digest hash a) ((y.learn hash members x).digest hash a) := by
-    intro x y fx fy
-    have gives := sync_complete hash (g := y) fx (fun a _ => all a) a
-    cases held : x.learn hash members y a with
+    {x y : Registry Host Value} (fx : x.Filed) (fy : y.Filed)
+    {dx dy : Host → Option Version} (sx : x.Sent hash dx) (sy : y.Sent hash dy) (a : Host) :
+    (x.learn hash members y dx).digest hash a = (y.learn hash members x dy).digest hash a := by
+  have half : ∀ {x y : Registry Host Value} {dx dy : Host → Option Version},
+      x.Filed → y.Filed → y.Sent hash dy →
+      AtMost ((x.learn hash members y dx).digest hash a)
+        ((y.learn hash members x dy).digest hash a) := by
+    intro x y dx dy fx fy sy
+    have gives := sync_complete hash sy fx (fun a _ => all a) a
+    cases held : x.learn hash members y dx a with
     | none => simp [Registry.digest, held, AtMost, Less]
     | some r =>
-      have e : (x.learn hash members y).digest hash a = some (r.version hash) := by
+      have e : (x.learn hash members y dx).digest hash a = some (r.version hash) := by
         simp [Registry.digest, held]
       rw [e]
       rcases mergeAll_only hash held with h | ⟨h, rfl⟩
       · have : x.digest hash a = some (r.version hash) := by simp [Registry.digest, h]
         rwa [this] at gives
-      · obtain ⟨c, h⟩ := missing_held hash h
+      · obtain ⟨c, h⟩ := missingFrom_held hash h
         have grows := mergeAll_grows hash (g := y)
-          (rs := x.missing hash members (y.digest hash)) r.author
+          (rs := x.missingFrom hash members dy) r.author
         rw [← fy c r h] at h
         have : y.digest hash r.author = some (r.version hash) := by simp [Registry.digest, h]
         rwa [this] at grows
-  exact (half fx fy).antisymm (half fy fx)
+  exact (half fx fy sy).antisymm (half fy fx sx)
 
 /-- A band where nobody publishes and nobody crashes. `knows h a` says that
 news of `a` has had a way to reach `h`: a chain of complete syncs that starts
@@ -484,12 +497,12 @@ inductive Quiet (hash : Value → Nat) (members : List Host) (b : Band Host Valu
   | receive {c knows} (h r) : Quiet hash members b c knows → r ∈ c.published →
       Quiet hash members b
         { c with registry := update c.registry h ((c.registry h).merge hash r) } knows
-  | sync {c knows} (x y) : Quiet hash members b c knows →
+  | sync {c knows} (x y d) : Quiet hash members b c knows → (c.registry y).Sent hash d →
       Quiet hash members b
-        { c with registry := update c.registry y ((c.registry y).learn hash members (c.registry x)) }
+        { c with registry := update c.registry y ((c.registry y).learn hash members (c.registry x) d) }
         (fun h a => knows h a ∨ (h = y ∧ knows x a))
 
-theorem Sound.learn {b : Band Host Value} (s : Sound hash b) (h : Host)
+theorem Sound.mergeAll {b : Band Host Value} (s : Sound hash b) (h : Host)
     {rs : List (Record Host Value)} (known : ∀ r, r ∈ rs → r ∈ b.published) :
     Sound hash { b with registry := update b.registry h ((b.registry h).mergeAll hash rs) } := by
   induction rs generalizing b with
@@ -523,13 +536,13 @@ theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
       simp only [update]; split
       · subst h; exact Registry.merge_grows hash a
       · exact .refl _
-    | @sync c _ x y _ ih =>
+    | @sync c _ x y d _ sent ih =>
       obtain ⟨sc, disk, ih⟩ := ih
-      have known : ∀ r, r ∈ (c.registry x).missing hash members ((c.registry y).digest hash) →
+      have known : ∀ r, r ∈ (c.registry x).missingFrom hash members d →
           r ∈ c.published := fun r hr => by
-        obtain ⟨a, held⟩ := Registry.missing_held hash hr
+        obtain ⟨a, held⟩ := Registry.missingFrom_held hash hr
         exact sc.genuine x a r held
-      refine ⟨sc.learn y known, disk, fun h a k => ?_⟩
+      refine ⟨sc.mergeAll y known, disk, fun h a k => ?_⟩
       simp only [update]
       rcases k with k | ⟨rfl, k⟩
       · refine (ih h a k).trans ?_
@@ -538,7 +551,7 @@ theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
         · exact .refl _
       · rw [ite_eq_left rfl]
         exact (ih x a k).trans
-          (Registry.sync_complete hash (sc.filed x) (fun a _ => all a) a)
+          (Registry.sync_complete hash sent (sc.filed x) (fun a _ => all a) a)
   obtain ⟨sc, disk, main⟩ := main
   refine AtMost.antisymm ?_ (main h a k)
   cases held : c.registry h a with
