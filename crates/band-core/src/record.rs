@@ -30,7 +30,7 @@ const FORMAT: &[u8; 24] = b"band/record/0 ML-DSA-87\n";
 const KEY_LEN: usize = 2592;
 const SIGNATURE_LEN: usize = 4627;
 
-/// Names a host by the hash of its public signing key, so that anyone holding
+/// Names a host by the hash of its public working key, so that anyone holding
 /// a record can check which host wrote it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostId([u8; Self::LEN]);
@@ -103,13 +103,14 @@ impl Version {
     }
 }
 
-/// A host's signing key.
-pub struct SigningKey {
+/// Signs what a host says about itself. Until there is an identity key, the
+/// hash of its public half is also the host's ID.
+pub struct WorkingKey {
     pair: PqdsaKeyPair,
     id: HostId,
 }
 
-impl SigningKey {
+impl WorkingKey {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed)
             .expect("every 32-byte seed yields an ML-DSA key");

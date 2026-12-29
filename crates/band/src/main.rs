@@ -2,9 +2,9 @@ mod daemon;
 mod home;
 mod members;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::Write, path::PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -28,7 +28,8 @@ struct HomeArg {
 #[derive(Subcommand)]
 enum Command {
     /// Create this host's keys if it has none, and print its host ID and
-    /// endpoint ID. Add an address to make its line in the members file.
+    /// endpoint ID. Add an address to make its line in the members file. The
+    /// directory that will hold the home must exist.
     Init(HomeArg),
     /// Run the daemon.
     Run {
@@ -43,6 +44,9 @@ enum Command {
     Ping(HomeArg),
     /// Replace what this host says about itself, and print the new record's
     /// sequence number. The other members learn of it by gossip.
+    ///
+    /// After restoring the home from a backup, wait until `band records` shows
+    /// this host's latest record. Until then the band may discard a new one.
     Publish {
         #[command(flatten)]
         home: HomeArg,
@@ -53,36 +57,39 @@ enum Command {
     Records(HomeArg),
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode> {
-    match Cli::parse().command {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run(Cli::parse().command));
+    // Do not wait for a publish that is stuck on a dead disk. Cutting it off
+    // is no worse than a crash, which saving a record survives.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run(command: Command) -> Result<()> {
+    let mut out = std::io::stdout();
+
+    match command {
         Command::Init(HomeArg { home }) => {
             let keys = Home::new(home).init()?;
-            println!("{} {}", keys.signing_key.id(), keys.endpoint_key.public());
+            writeln!(
+                out,
+                "{} {}",
+                keys.working_key.id(),
+                keys.endpoint_key.public()
+            )?;
         }
         Command::Run { home, members } => {
             daemon::run(Home::new(home.home), Members::load(&members)?).await?;
         }
-        Command::Ping(home) => {
-            let tally = ask(home, "ping", b"").await?;
-            let (answered, members) = tally
-                .split_once(' ')
-                .context("the daemon sent a malformed tally")?;
-            println!("{answered} of {members} members answered");
-
-            if answered != members {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
+        Command::Ping(home) => writeln!(out, "{}", ask(home, "ping", b"").await?)?,
         Command::Publish { home, value } => {
-            println!("{}", ask(home, "publish", value.as_bytes()).await?);
+            writeln!(out, "{}", ask(home, "publish", value.as_bytes()).await?)?;
         }
-        Command::Records(home) => {
-            ask(home, "records", b"").await?;
-        }
+        Command::Records(home) => drop(ask(home, "records", b"").await?),
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Runs a command in the local daemon. Prints each line of its answer except
@@ -97,7 +104,8 @@ async fn ask(HomeArg { home }: HomeArg, command: &str, input: &[u8]) -> Result<S
         match line.split_once(' ') {
             Some(("done", result)) => return Ok(result.to_owned()),
             Some(("error", e)) => bail!("{e}"),
-            _ => println!("{line}"),
+            // Unlike `println!`, does not panic when the reader has gone.
+            _ => writeln!(std::io::stdout(), "{line}")?,
         }
     }
 

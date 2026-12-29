@@ -1,46 +1,53 @@
 use std::{
-    collections::BTreeSet,
     fmt,
     io::Write,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use band::sync::{self, exchange, lock};
 use band_core::{
-    HostId, Registry, SigningKey,
+    HostId, Registry, WorkingKey,
     ping::{self, PING, PONG},
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
+    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
-use rand::seq::SliceRandom;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
+    sync::Semaphore,
     task::JoinSet,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{MissedTickBehavior, interval, sleep, timeout},
 };
 
 use crate::{
-    home::{ClaimedHome, Home, Keys},
+    home::{Home, Keys, LockedHome},
     members::{Member, Members},
 };
 
-/// How long another host may take to connect, to answer a ping, or to hang up.
+/// How long another host may take to connect or to answer a ping.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long the exchange of a sync may take. Over a slow link with packet loss,
-/// a large band's digests alone need several seconds.
+/// How long an exchange may take. Over a slow link with packet loss, a large
+/// band's digests alone need several seconds.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often this host starts a sync with another.
+/// How often this host starts a sync, with one peer or another.
 const GOSSIP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many hosts may be connecting to this one at the same moment. Members
+/// need only a few.
+const MAX_HANDSHAKES: usize = 200;
 
 /// Close code for a host that is not in the members file.
 const NOT_A_MEMBER: u32 = 1;
@@ -48,23 +55,21 @@ const NOT_A_MEMBER: u32 = 1;
 struct Daemon {
     /// Held for the whole of each publish, so that every record gets its own
     /// number. It has its own lock so that a slow disk delays nothing else.
-    home: Mutex<ClaimedHome>,
-    signing_key: SigningKey,
+    home: Mutex<LockedHome>,
+    working_key: WorkingKey,
     endpoint: Endpoint,
     members: Members,
     registry: Mutex<Registry>,
-    /// The hosts whose last sync failed.
-    unreachable: Mutex<BTreeSet<HostId>>,
 }
 
 /// Runs until the process is told to stop.
 pub async fn run(home: Home, members: Members) -> Result<()> {
     let Keys {
-        signing_key,
+        working_key,
         endpoint_key,
     } = home.keys()?;
-    let home = home.claim()?;
-    let id = signing_key.id();
+    let home = home.lock()?;
+    let id = working_key.id();
     let member = members
         .get(&id)
         .with_context(|| format!("this host, {id}, is not in the members file"))?;
@@ -91,19 +96,23 @@ pub async fn run(home: Home, members: Members) -> Result<()> {
 
     let daemon = Arc::new(Daemon {
         home: Mutex::new(home),
-        signing_key,
+        working_key,
         endpoint,
         members,
         registry: Mutex::new(registry),
-        unreachable: Mutex::default(),
     });
+    let peers = daemon.members.iter().filter(|member| member.id != id);
+    let cycle = GOSSIP_INTERVAL.mul_f64(daemon.members.iter().len() as f64 - 1.0);
+    let gossip: JoinSet<()> = peers
+        .map(|&peer| daemon.clone().gossip(peer, cycle))
+        .collect();
     let result = tokio::select! {
-        () = daemon.clone().serve_members() => Err(anyhow!("the network endpoint stopped")),
-        never = daemon.clone().gossip() => never,
-        result = daemon.clone().serve_local(socket) => result,
+        () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
+        never = daemon.serve_local(socket) => never,
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         _ = terminate.recv() => Ok(()),
     };
+    drop(gossip);
     daemon.endpoint.close().await;
     result
 }
@@ -112,6 +121,13 @@ async fn bind(key: SecretKey, address: SocketAddr) -> Result<Endpoint> {
     Endpoint::builder(presets::Empty)
         .crypto_provider(Arc::new(crypto()))
         .relay_mode(RelayMode::Disabled)
+        // Looking for the largest packet that fits takes a quarter of an idle
+        // sync's traffic, and the connection closes before that pays off.
+        .transport_config(
+            QuicTransportConfig::builder()
+                .mtu_discovery_config(None)
+                .build(),
+        )
         .secret_key(key)
         .alpns(vec![ping::ALPN.to_vec(), sync::ALPN.to_vec()])
         .clear_ip_transports()
@@ -139,15 +155,19 @@ fn crypto() -> CryptoProvider {
 
 impl Daemon {
     fn id(&self) -> HostId {
-        self.signing_key.id()
+        self.working_key.id()
     }
 
     /// Signs `value` as this host's newest record and returns its sequence
     /// number. Other hosts learn of it by gossip.
     fn publish(&self, value: &[u8]) -> Result<u64> {
-        let home = lock(&self.home);
+        // Waiting would pile publishes up behind a disk that never answers.
+        let Ok(home) = self.home.try_lock() else {
+            bail!("an earlier publish is still being saved");
+        };
+
         let seq = lock(&self.registry).next_seq(&self.id());
-        let record = self.signing_key.sign(seq, value)?;
+        let record = self.working_key.sign(seq, value)?;
         // The disk comes first. If another host could see the record before a
         // crash lost it, this host would reuse the number.
         home.save(&record)?;
@@ -159,42 +179,27 @@ impl Daemon {
         Ok(seq)
     }
 
-    /// Starts a sync with every other member once, in random order, then goes
-    /// round again. Random order spreads news fast, and taking turns bounds
-    /// how long any two live hosts go without a sync.
-    async fn gossip(self: Arc<Self>) -> ! {
-        let mut ticks = interval(GOSSIP_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut turns: Vec<Member> = vec![];
+    /// Syncs with `peer` once in every `cycle`, for as long as the daemon runs.
+    /// Each peer has a task of its own, so a dead one holds up no other, and
+    /// each starts at a random moment, which spreads news fast.
+    async fn gossip(self: Arc<Self>, peer: Member, cycle: Duration) {
+        sleep(cycle.mul_f64(rand::random())).await;
+        let mut turns = interval(cycle);
+        turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut failing = false;
 
         loop {
-            ticks.tick().await;
+            turns.tick().await;
+            let result = self.sync(&peer).await;
 
-            if turns.is_empty() {
-                turns.extend(self.members.iter().filter(|peer| peer.id != self.id()));
-                turns.shuffle(&mut rand::rng());
+            // Only changes are logged, so a host that stays down costs a line.
+            match &result {
+                Ok(()) if failing => log(format_args!("syncing with {} again", peer.id)),
+                Err(e) if !failing => log(format_args!("no sync with {}: {e:#}", peer.id)),
+                _ => {}
             }
 
-            if let Some(peer) = turns.pop() {
-                // A dead host must not hold up the turns of live ones.
-                let daemon = self.clone();
-                tokio::spawn(async move {
-                    let result = daemon.sync(&peer).await;
-                    daemon.note(peer.id, result);
-                });
-            }
-        }
-    }
-
-    /// Logs how a sync went only if the last one went otherwise, so that a
-    /// host that stays down costs one line.
-    fn note(&self, peer: HostId, result: Result<()>) {
-        let mut unreachable = lock(&self.unreachable);
-
-        match result {
-            Ok(()) if unreachable.remove(&peer) => log(format_args!("syncing with {peer} again")),
-            Err(e) if unreachable.insert(peer) => log(format_args!("no sync with {peer}: {e:#}")),
-            _ => {}
+            failing = result.is_err();
         }
     }
 
@@ -212,7 +217,9 @@ impl Daemon {
         Ok(())
     }
 
-    /// Returns the round trip on an open connection, without the handshake.
+    /// Returns how long the answer took once the connection was open. In a
+    /// large band that includes waiting for the other pings this host sends at
+    /// once.
     async fn ping(&self, member: &Member) -> Result<Duration> {
         let (connection, mut send, mut receive) = self.dial(member, ping::ALPN).await?;
         let start = Instant::now();
@@ -246,22 +253,44 @@ impl Daemon {
         .await
     }
 
-    async fn serve_members(self: Arc<Self>) {
+    async fn serve_members(self: &Arc<Self>) {
+        let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+
         while let Some(incoming) = self.endpoint.accept().await {
+            // When this many are connecting, someone is flooding this host. A
+            // caller must then show that it owns its address before it takes
+            // up memory, which costs an honest one a round trip.
+            if slots.available_permits() <= MAX_HANDSHAKES / 2 && !incoming.remote_addr_validated()
+            {
+                drop(incoming.retry());
+                continue;
+            }
+
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                // An honest caller asks again.
+                incoming.ignore();
+                continue;
+            };
+
             let daemon = self.clone();
             tokio::spawn(async move {
                 let from = incoming.remote_addr();
+                let result = async {
+                    let connected =
+                        in_time("connecting", REPLY_TIMEOUT, async { Ok(incoming.await?) });
+                    let connection = connected.await?;
+                    drop(slot);
+                    daemon.answer(connection).await
+                };
 
-                if let Err(e) = daemon.answer(incoming).await {
+                if let Err(e) = result.await {
                     log(format_args!("dropped a connection from {from:?}: {e:#}"));
                 }
             });
         }
     }
 
-    async fn answer(&self, incoming: Incoming) -> Result<()> {
-        let connection =
-            in_time("connecting", REPLY_TIMEOUT, async { Ok(incoming.await?) }).await?;
+    async fn answer(&self, connection: Connection) -> Result<()> {
         let endpoint_id = connection.remote_id();
 
         let Some(member) = self.members.by_endpoint_id(&endpoint_id) else {
@@ -269,7 +298,7 @@ impl Daemon {
             bail!("refused endpoint {endpoint_id}: not a member");
         };
 
-        in_time("talking", EXCHANGE_TIMEOUT, async {
+        in_time("serving it", EXCHANGE_TIMEOUT, async {
             let (mut send, mut receive) = connection.accept_bi().await?;
 
             if connection.alpn() == sync::ALPN {
@@ -281,17 +310,24 @@ impl Daemon {
             Ok(send.finish()?)
         })
         .await
-        .with_context(|| format!("no answer for {}", member.id))?;
-        // Dropping the connection could discard an answer still in flight, so
-        // give the caller time to hang up. If it never does, it has crashed,
-        // and there is nothing left to do for it.
-        drop(timeout(REPLY_TIMEOUT, connection.closed()).await);
+        .with_context(|| format!("member {}", member.id))?;
+        // Dropping the connection discards whatever is still in flight, so
+        // wait for the caller to hang up. It gives up within this time itself.
+        drop(timeout(EXCHANGE_TIMEOUT, connection.closed()).await);
         Ok(())
     }
 
-    async fn serve_local(self: Arc<Self>, socket: UnixListener) -> Result<()> {
+    async fn serve_local(self: &Arc<Self>, socket: UnixListener) -> ! {
         loop {
-            let (stream, _) = socket.accept().await?;
+            let stream = match socket.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    log(format_args!("cannot accept a local command: {e}"));
+                    // Most likely too many files are open, which may pass.
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
             let daemon = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = daemon.command(stream).await {
@@ -304,7 +340,7 @@ impl Daemon {
     /// Serves one local command: a line that names it, then its input up to
     /// the end of the stream. The answer ends with a line that starts with
     /// `done` or `error`.
-    async fn command(self: Arc<Self>, stream: UnixStream) -> Result<()> {
+    async fn command(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
         let (mut name, mut input) = (String::new(), vec![]);
@@ -329,7 +365,7 @@ impl Daemon {
         };
         let last = match answer {
             Ok(result) => format!("done {result}\n"),
-            Err(e) => format!("error {e:#}\n"),
+            Err(e) => format!("error {}\n", one_line(&e)),
         };
         write.write_all(last.as_bytes()).await?;
         Ok(())
@@ -351,8 +387,7 @@ impl Daemon {
             .collect()
     }
 
-    /// Writes one line for each member, and returns how many answered and how
-    /// many there are.
+    /// Writes one line for each member, and fails unless all answer.
     async fn ping_all(
         self: &Arc<Self>,
         write: &mut (impl AsyncWriteExt + Unpin),
@@ -377,12 +412,15 @@ impl Daemon {
                     answered += 1;
                     format!("pong {id} {:.2} ms\n", took.as_secs_f64() * 1e3)
                 }
-                Err(e) => format!("lost {id} {e:#}\n"),
+                Err(e) => format!("lost {id} {}\n", one_line(&e)),
             };
             write.write_all(line.as_bytes()).await?;
         }
 
-        Ok(format!("{answered} {}", self.members.iter().len()))
+        let members = self.members.iter().len();
+        let tally = format!("{answered} of {members} members answered");
+        ensure!(answered == members, "{tally}");
+        Ok(tally)
     }
 }
 
@@ -391,9 +429,10 @@ async fn in_time<T>(
     limit: Duration,
     step: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    timeout(limit, step)
-        .await
-        .unwrap_or_else(|_| bail!("{what} took over {limit:?}"))
+    match timeout(limit, step).await {
+        Ok(result) => result.with_context(|| format!("{what} failed")),
+        Err(_) => bail!("{what} took over {limit:?}"),
+    }
 }
 
 async fn pong(send: &mut SendStream, receive: &mut RecvStream) -> Result<()> {
@@ -404,7 +443,28 @@ async fn pong(send: &mut SendStream, receive: &mut RecvStream) -> Result<()> {
     Ok(())
 }
 
-/// Unlike `eprintln!`, does not panic when nobody can read the log any more.
+/// Keeps an error to one line. It can quote bytes that a stranger sent, and
+/// both the log and the answers to local commands go by lines.
+fn one_line(e: &anyhow::Error) -> String {
+    printable(format_args!("{e:#}"))
+}
+
+fn printable(text: fmt::Arguments<'_>) -> String {
+    text.to_string().replace(char::is_control, " ")
+}
+
+/// Writes a line to standard error, from a thread of its own. A log that is
+/// closed or full then costs lines, and not the daemon.
 fn log(line: fmt::Arguments<'_>) {
-    drop(writeln!(std::io::stderr(), "band: {line}"));
+    static LINES: LazyLock<SyncSender<String>> = LazyLock::new(|| {
+        let (send, lines) = sync_channel(256);
+        thread::spawn(move || {
+            for line in lines {
+                drop(writeln!(std::io::stderr(), "band: {line}"));
+            }
+        });
+
+        send
+    });
+    drop(LINES.try_send(printable(line)));
 }

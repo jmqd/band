@@ -8,11 +8,11 @@ use std::sync::{LazyLock, Mutex};
 
 use arbitrary::Arbitrary;
 use band::sync::{exchange, lock};
-use band_core::{Record, Registry, SigningKey};
+use band_core::{Record, Registry, WorkingKey};
 use libfuzzer_sys::fuzz_target;
 
-static KEYS: LazyLock<[SigningKey; 3]> =
-    LazyLock::new(|| std::array::from_fn(|n| SigningKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[WorkingKey; 3]> =
+    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
 /// Two records of each of the first two hosts, which are members, and of the
 /// third, which is not.
@@ -46,7 +46,7 @@ fn frame(sent: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fuzz_target!(|input: Input| {
-    let mut registry = Registry::new(KEYS[..2].iter().map(SigningKey::id));
+    let mut registry = Registry::new(KEYS[..2].iter().map(WorkingKey::id));
     for which in input.held.into_iter().flatten() {
         registry.merge(pick(which).clone());
     }

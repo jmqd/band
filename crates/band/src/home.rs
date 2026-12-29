@@ -1,22 +1,22 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use band_core::{Record, SigningKey};
+use band_core::{Record, WorkingKey};
 use iroh::SecretKey;
 use tokio::net::{UnixListener, UnixStream};
 
 /// The directory that holds one host's private state.
 pub struct Home(PathBuf);
 
-/// The two keys that make up a host's identity.
+/// The private keys that a host keeps.
 pub struct Keys {
     /// Signs records. The hash of its public half is the host's ID.
-    pub signing_key: SigningKey,
+    pub working_key: WorkingKey,
     /// Opens connections. Its public half is the host's endpoint ID.
     pub endpoint_key: SecretKey,
 }
@@ -35,29 +35,31 @@ impl Home {
             return Err(e).with_context(|| format!("cannot create {}", self.0.display()));
         }
 
-        let dir = fs::canonicalize(&self.0)
-            .with_context(|| format!("cannot find {}", self.0.display()))?;
-        sync_directory(dir.parent().unwrap_or(&dir))?;
-
         if !self.missing_keys()?.is_empty() {
+            match flush_directory(&self.0.join("..")) {
+                // Then this user cannot have made the directory, and whoever
+                // did has seen to it.
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+                result => result.with_context(|| self.cannot_flush())?,
+            }
+
             // Under the lock, no other call can have made them meanwhile.
-            let _lock = self.lock()?;
+            let home = self.lock()?;
 
             for path in self.missing_keys()? {
-                self.write(&path, &rand::random::<[u8; 32]>())?;
+                home.write(&path, &rand::random::<[u8; 32]>())?;
             }
         }
 
         // An earlier call may have died just before it did this.
-        sync_directory(&self.0)?;
-
+        flush_directory(&self.0).with_context(|| self.cannot_flush())?;
         self.keys()
     }
 
     fn missing_keys(&self) -> Result<Vec<PathBuf>> {
         let mut missing = vec![];
 
-        for path in [self.signing_key_path(), self.endpoint_key_path()] {
+        for path in [self.working_key_path(), self.endpoint_key_path()] {
             // Only a clear "no" counts, because creating a key replaces it.
             if !fs::exists(&path).with_context(|| format!("cannot check {}", path.display()))? {
                 missing.push(path);
@@ -69,53 +71,36 @@ impl Home {
 
     pub fn keys(&self) -> Result<Keys> {
         Ok(Keys {
-            signing_key: SigningKey::from_seed(&read_seed(&self.signing_key_path())?),
+            working_key: WorkingKey::from_seed(&read_seed(&self.working_key_path())?),
             endpoint_key: SecretKey::from_bytes(&read_seed(&self.endpoint_key_path())?),
         })
     }
 
-    /// Takes this directory for one daemon.
-    pub fn claim(self) -> Result<ClaimedHome> {
-        Ok(ClaimedHome {
-            _lock: self.lock()?,
-            home: self,
-        })
-    }
-
-    fn lock(&self) -> Result<File> {
+    /// Locks this directory until the result is dropped or the process ends.
+    pub fn lock(&self) -> Result<LockedHome> {
         let path = self.0.join("lock");
         let file =
             File::create(&path).with_context(|| format!("cannot open {}", path.display()))?;
 
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 bail!("another band process is using {}", self.0.display())
             }
             Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("cannot lock {}", path.display()))
+                return Err(e).with_context(|| format!("cannot lock {}", path.display()));
             }
         }
-    }
 
-    /// Writes a private file whole. After a crash the file is as it was
-    /// before or as it is after, and once this returns, as it is after. Only
-    /// the holder of the lock may call this, because drafts share a name.
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let draft = path.with_extension("new");
-        let write = || {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&draft)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            fs::rename(&draft, path)
-        };
-        write().with_context(|| format!("cannot write {}", path.display()))?;
-        sync_directory(&self.0)
+        // Whoever held the lock before may have died while saving, and left a
+        // file that a power cut could still undo. Settle that before anyone
+        // sees it.
+        flush_directory(&self.0).with_context(|| self.cannot_flush())?;
+
+        Ok(LockedHome {
+            home: Self(self.0.clone()),
+            _lock: file,
+        })
     }
 
     pub async fn connect(&self) -> Result<UnixStream> {
@@ -125,8 +110,12 @@ impl Home {
             .with_context(|| format!("cannot reach a daemon at {}", path.display()))
     }
 
+    fn cannot_flush(&self) -> String {
+        format!("cannot flush {} to disk", self.0.display())
+    }
+
     // Each key's file name records its algorithm, so that others can be added.
-    fn signing_key_path(&self) -> PathBuf {
+    fn working_key_path(&self) -> PathBuf {
         self.0.join("ml-dsa-87.key")
     }
 
@@ -143,19 +132,16 @@ impl Home {
     }
 }
 
-/// A home that no other daemon can use until this is dropped. Two daemons that
-/// shared one would each publish under the same sequence numbers.
-pub struct ClaimedHome {
+/// A home that no other process can lock. Two daemons that shared one would
+/// each publish under the same sequence numbers.
+pub struct LockedHome {
     home: Home,
     _lock: File,
 }
 
-impl ClaimedHome {
+impl LockedHome {
     /// Returns the last record that this host published, if it ever has.
     pub fn record(&self) -> Result<Option<Record>> {
-        // A daemon that died while saving may have left a record that a power
-        // cut could still undo. Nobody may see it before that is settled.
-        sync_directory(&self.home.0)?;
         let path = self.home.record_path();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -170,7 +156,27 @@ impl ClaimedHome {
 
     /// Replaces this host's record for good.
     pub fn save(&self, record: &Record) -> Result<()> {
-        self.home.write(&self.home.record_path(), record.as_bytes())
+        self.write(&self.home.record_path(), record.as_bytes())
+    }
+
+    /// Writes a private file whole. After a crash the file is as it was before
+    /// or as it is after, and once this returns, as it is after.
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let draft = path.with_extension("new");
+        let write = || {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&draft)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::rename(&draft, path)?;
+            flush_directory(&self.home.0)
+        };
+
+        write().with_context(|| format!("cannot write {}", path.display()))
     }
 
     /// Opens the socket that local commands use. No other daemon is running
@@ -189,10 +195,8 @@ impl ClaimedHome {
 }
 
 /// Makes the names of new files in a directory survive a power cut.
-fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("cannot sync {}", path.display()))
+fn flush_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 fn read_seed(path: &Path) -> Result<[u8; 32]> {

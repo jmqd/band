@@ -2,10 +2,10 @@
 
 use std::sync::LazyLock;
 
-use band_core::{HostId, Record, RecordError, SigningKey};
+use band_core::{HostId, Record, RecordError, WorkingKey};
 use proptest::{collection::vec, prelude::*, sample::Index};
 
-static KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_seed(&[7; 32]));
+static KEY: LazyLock<WorkingKey> = LazyLock::new(|| WorkingKey::from_seed(&[7; 32]));
 
 fn value() -> impl Strategy<Value = Vec<u8>> {
     vec(any::<u8>(), 0..=Record::MAX_VALUE_LEN)
@@ -50,7 +50,7 @@ proptest! {
 
     #[test]
     fn a_host_id_survives_being_printed_and_read(seed: [u8; 32]) {
-        let id = SigningKey::from_seed(&seed).id();
+        let id = WorkingKey::from_seed(&seed).id();
         prop_assert_eq!(id.to_string().parse::<HostId>().unwrap(), id);
     }
 }

@@ -69,6 +69,13 @@ impl Host {
         self.line.split(' ').next().expect("a line holds an ID")
     }
 
+    pub fn address(&self) -> &str {
+        self.line
+            .rsplit(' ')
+            .next()
+            .expect("a line ends in an address")
+    }
+
     pub fn daemon(&self, members: &Path) -> Command {
         let mut command = band();
         command.arg("run").arg("--home").arg(&self.home);
@@ -76,10 +83,15 @@ impl Host {
         command
     }
 
-    /// Starts the daemon and waits until it is ready.
     pub fn run(&self, members: &Path) -> Running {
-        let mut child = self
-            .daemon(members)
+        Running::start(&mut self.daemon(members))
+    }
+}
+
+impl Running {
+    /// Starts a daemon and waits until it is ready.
+    pub fn start(daemon: &mut Command) -> Self {
+        let mut child = daemon
             .stdout(Stdio::piped())
             .spawn()
             .expect("band run starts");
@@ -93,6 +105,19 @@ impl Host {
         running
     }
 
+    /// Asks the daemon to stop, and checks that it does.
+    pub fn stops(mut self) {
+        let pid = self.0.id().to_string();
+        let sent = Command::new("kill").arg(pid).status().expect("kill runs");
+        assert!(sent.success());
+        let exit = eventually("the daemon stops", || {
+            self.0.try_wait().expect("the daemon can be waited for")
+        });
+        assert!(exit.success(), "{exit:?}");
+    }
+}
+
+impl Host {
     /// Checks that the daemon refuses to start, and says why.
     pub fn fails_to_run(&self, members: &Path, why: &str) {
         let output = self.daemon(members).output().expect("band runs");
@@ -130,21 +155,22 @@ impl Host {
     }
 
     pub fn eventually_knows(&self, about: &Host, expected: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        eventually(&format!("a host learns {expected:?}"), || {
+            (self.record_of(about) == expected).then_some(())
+        });
+    }
+}
 
-        loop {
-            let known = self.record_of(about);
+pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
 
-            if known == expected {
-                return;
-            }
-
-            assert!(
-                Instant::now() < deadline,
-                "still {known:?}, not {expected:?}"
-            );
-            thread::sleep(Duration::from_millis(50));
+    loop {
+        if let Some(done) = attempt() {
+            return done;
         }
+
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

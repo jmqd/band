@@ -8,7 +8,7 @@ mod record;
 mod registry;
 
 pub use record::{
-    HostId, ParseHostIdError, Record, RecordError, SigningKey, ValueTooLong, Version,
+    HostId, ParseHostIdError, Record, RecordError, ValueTooLong, Version, WorkingKey,
 };
 pub use registry::{Digest, DigestError, Registry};
 

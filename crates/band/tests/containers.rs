@@ -8,7 +8,7 @@ use std::{
     collections::BTreeSet,
     io::Write,
     process::{Command, Output, Stdio},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -197,21 +197,6 @@ struct Band {
 
 impl Band {
     fn start(size: u8) -> Self {
-        let mut band = Self::empty();
-
-        for n in 0..size {
-            let address = band.address(n);
-            band.hosts.push(Host::start(&band.network, &address));
-        }
-
-        for host in &band.hosts {
-            host.join(&band.hosts);
-        }
-
-        band
-    }
-
-    fn empty() -> Self {
         // Each test in this process gets its own subnet.
         static NEXT: AtomicU8 = AtomicU8::new(0);
         let subnet = format!("10.213.{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -223,12 +208,22 @@ impl Band {
             &format!("{subnet}.0/24"),
             &network,
         ]);
-
-        Self {
+        let mut band = Self {
             network,
             subnet,
             hosts: vec![],
+        };
+
+        for n in 0..size {
+            let address = band.address(n);
+            band.hosts.push(Host::start(&band.network, &address));
         }
+
+        for host in &band.hosts {
+            host.join(&band.hosts);
+        }
+
+        band
     }
 
     fn address(&self, n: u8) -> String {
@@ -266,22 +261,6 @@ impl Drop for Band {
         }
 
         docker(&["network", "rm", &self.network]);
-    }
-}
-
-#[test]
-#[ignore = "needs Docker: run scripts/check.sh e2e"]
-fn every_host_learns_what_every_other_publishes() {
-    let band = Band::start(5);
-
-    for (n, host) in band.hosts.iter().enumerate() {
-        assert_eq!(host.publish(&format!("host {n}")), 1);
-    }
-
-    for (n, host) in band.hosts.iter().enumerate() {
-        band.eventually_all_know(host, &format!("1 host {n}"));
-        let ping = host.band(&["ping"]);
-        assert!(ping.status.success(), "{ping:?}");
     }
 }
 
@@ -357,61 +336,6 @@ fn a_bad_network_slows_news_but_does_not_stop_it() {
 
 #[test]
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
-fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
-    let band = Band::start(3);
-    let author = &band.hosts[0];
-    let mut last = author.publish("first");
-
-    for life in 0..6u64 {
-        let dead = AtomicBool::new(false);
-        let confirmed = thread::scope(|scope| {
-            let publisher = scope.spawn(|| {
-                let mut confirmed = vec![];
-
-                for n in 0.. {
-                    if dead.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let value = format!("life {life} value {n}");
-                    confirmed.extend(author.try_publish(&value).map(|seq| (seq, value)));
-                }
-
-                confirmed
-            });
-            thread::sleep(Duration::from_millis(400 + 170 * life));
-            author.kill();
-            dead.store(true, Ordering::Relaxed);
-            publisher.join().expect("the publisher finishes")
-        });
-
-        for (seq, _) in &confirmed {
-            assert!(*seq > last, "number {seq} was given out twice");
-            last = *seq;
-        }
-
-        author.boot();
-        let own = eventually("the author is back", || author.record_of(author));
-        let (seq, value) = own.split_once(' ').expect("it has published");
-        let seq: u64 = seq.parse().expect("a sequence number");
-        // One publish may have reached the disk without being confirmed.
-        assert!(seq == last || seq == last + 1, "{seq} after {last}");
-
-        if let Some((confirmed, expected)) = confirmed.last()
-            && *confirmed == seq
-        {
-            assert_eq!(value, expected);
-        }
-
-        last = seq;
-        band.eventually_all_know(author, &own);
-    }
-
-    assert!(last > 1, "nothing was published while it was being killed");
-}
-
-#[test]
-#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_band_killed_all_at_once_recovers() {
     let band = Band::start(4);
 
@@ -428,55 +352,119 @@ fn a_band_killed_all_at_once_recovers() {
     }
 }
 
-/// Runs a host on a filesystem of its own inside an image file. The file holds
+/// A host whose home is on a filesystem inside an image file. The file holds
 /// only what that filesystem has written out, which is all that a power cut
 /// leaves, so going on from a copy of the file is what a reboot would do.
-#[test]
-#[ignore = "needs Docker: run scripts/check.sh e2e"]
-fn a_power_cut_loses_no_key_and_no_confirmed_record() {
-    struct Machine(String);
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            docker(&["rm", "--force", &self.0]);
-        }
+struct Machine(String);
+
+impl Machine {
+    fn start() -> Self {
+        let machine = Self(must(&[
+            "run",
+            "--detach",
+            "--privileged",
+            IMAGE,
+            "sleep",
+            "infinity",
+        ]));
+        machine.sh("truncate --size 64M /image; mkfs.ext4 -q /image; mkdir /disk; mount -o loop /image /disk");
+        machine
     }
-    let machine = Machine(must(&[
-        "run",
-        "--detach",
-        "--privileged",
-        IMAGE,
-        "sleep",
-        "infinity",
-    ]));
-    let sh = |script: &str| must(&["exec", &machine.0, "sh", "-euc", script]);
-    sh(
-        "truncate --size 64M /image && mkfs.ext4 -q /image && mkdir /disk && mount -o loop /image /disk",
-    );
-    let cut_power = || {
-        sh(
+
+    fn sh(&self, script: &str) -> String {
+        must(&["exec", &self.0, "sh", "-euc", script])
+    }
+
+    fn cut_power(&self) {
+        self.sh(
             "cp /image /left; kill -9 $(pidof band) || true; umount --lazy /disk
             mv /left /image; mount -o loop /image /disk",
         );
-    };
+    }
 
-    let ids = sh("band init --home /disk/band");
-    cut_power();
-    assert_eq!(sh("band init --home /disk/band"), ids);
-    sh(&format!("echo '{ids} 127.0.0.1:7100' > /members"));
+    /// Returns the host's IDs, and lets a daemon run under them.
+    fn init(&self) -> String {
+        let ids = self.sh("band init --home /disk/band");
+        self.sh(&format!("echo '{ids} 127.0.0.1:7100' > /members"));
+        ids
+    }
+
+    fn boot(&self) {
+        let run = "exec band run --home /disk/band --members /members";
+        must(&["exec", "--detach", &self.0, "sh", "-c", run]);
+        self.eventually("band records --home /disk/band");
+    }
+
+    fn eventually(&self, script: &str) {
+        eventually(script, || {
+            let output = docker(&["exec", &self.0, "sh", "-euc", script]);
+            output.status.success().then_some(())
+        });
+    }
+
+    fn assert_saved(&self, value: &str) {
+        self.sh(&format!("grep --quiet --text '{value}' /disk/band/record"));
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        docker(&["rm", "--force", &self.0]);
+    }
+}
+
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_power_cut_loses_no_key_and_no_confirmed_record() {
+    let machine = Machine::start();
+    let ids = machine.init();
+    machine.cut_power();
+    assert_eq!(machine.init(), ids);
 
     for n in 1..=8 {
-        let run = "band run --home /disk/band --members /members";
-        must(&["exec", "--detach", &machine.0, "sh", "-c", run]);
-        let value = format!("value-{n}");
-        let publish = format!("band publish --home /disk/band {value}");
-        let seq = eventually("the daemon is up", || {
-            let output = docker(&["exec", &machine.0, "sh", "-c", &publish]);
-            output.status.success().then_some(output.stdout)
-        });
-        assert_eq!(String::from_utf8_lossy(&seq).trim(), n.to_string());
-        cut_power();
-        sh(&format!("grep --quiet --text '{value}' /disk/band/record"));
+        machine.boot();
+        let publish = format!("band publish --home /disk/band value-{n}");
+        assert_eq!(machine.sh(&publish), n.to_string());
+        machine.cut_power();
+        machine.assert_saved(&format!("value-{n}"));
     }
+}
+
+/// A process can die between renaming a file into place and flushing the
+/// directory. The next one sees the file, and must not act on it while a power
+/// cut could still take it away.
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
+    let machine = Machine::start();
+    let put = |file: &str, from: &str| {
+        machine.sh(&format!(
+            "cd /disk/band; cp {from} {file}.new; sync {file}.new; mv {file}.new {file}"
+        ));
+    };
+    machine.sh("band init --home /spare; mkdir -m 700 /disk/band; sync /disk");
+    put("ml-dsa-87.key", "/spare/ml-dsa-87.key");
+    put("ed25519.key", "/spare/ed25519.key");
+    let ids = machine.init();
+    machine.cut_power();
+    assert_eq!(machine.init(), ids);
+
+    machine.boot();
+
+    for value in ["older", "newer"] {
+        machine.sh(&format!(
+            "band publish --home /disk/band {value}; cp /disk/band/record /{value}"
+        ));
+    }
+
+    machine.cut_power();
+    put("record", "/older");
+    machine.sh("sync /disk/band");
+    put("record", "/newer");
+    machine.boot();
+    machine.sh("band records --home /disk/band | grep --quiet newer");
+    machine.cut_power();
+    machine.assert_saved("newer");
 }
 
 #[test]

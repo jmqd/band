@@ -20,6 +20,39 @@ fn init_prints_the_same_ids_every_time() {
     assert!(host.line.starts_with(stdout(&again).trim()), "{again:?}");
 }
 
+/// Renaming a key file or printing another ID for it would give every running
+/// host a new identity.
+#[test]
+fn keys_from_the_first_version_still_name_the_same_host() {
+    let dir = TempDir::new().unwrap();
+
+    for name in ["ml-dsa-87.key", "ed25519.key"] {
+        fs::write(dir.path().join(name), [7; 32]).unwrap();
+    }
+
+    let init = band().args(["init", "--home"]).arg(dir.path()).output();
+    assert_eq!(
+        stdout(&init.unwrap()),
+        "22f82df09f1c26792f2da878c71a859147393f355020d6c8ae280209725c066a \
+         ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\n"
+    );
+}
+
+#[test]
+fn a_reader_that_leaves_early_gets_no_panic() {
+    let dir = TempDir::new().unwrap();
+    let [host]: [Host; 1] = hosts(&dir);
+    let _running = host.run(&members(&dir, "members", &[&host]));
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = host
+        .command("records", &[])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(!stderr(&output).contains("panicked"), "{output:?}");
+}
+
 #[test]
 fn init_finishes_what_a_crash_left_half_done() {
     let dir = TempDir::new().unwrap();
@@ -62,7 +95,6 @@ fn a_daemon_refuses_a_members_file_that_is_wrong_and_says_where() {
     let path = dir.path().join("members");
 
     for (text, why) in [
-        (format!("{endpoint} {address}"), "members:1"),
         (format!("# old\n{endpoint} {address}"), "members:2"),
         (format!("{endpoint} {address}"), "expected `<host ID>"),
         (format!("{line}\n{line}"), "is listed twice"),
@@ -97,7 +129,7 @@ fn a_daemon_refuses_a_members_file_that_is_wrong_and_says_where() {
 }
 
 #[test]
-fn a_command_from_a_newer_band_is_refused_in_words() {
+fn an_unknown_command_is_refused_by_name() {
     let dir = TempDir::new().unwrap();
     let [host]: [Host; 1] = hosts(&dir);
     let _running = host.run(&members(&dir, "members", &[&host]));

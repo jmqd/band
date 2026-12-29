@@ -7,8 +7,8 @@ use std::{
 };
 
 use anyhow::Result;
-use band::sync::{exchange, lock};
-use band_core::{Record, Registry, SigningKey};
+use band::sync::{ALPN, exchange, lock};
+use band_core::{Record, Registry, WorkingKey};
 use proptest::{
     collection::vec,
     prelude::*,
@@ -16,8 +16,8 @@ use proptest::{
 };
 use tokio::io::{AsyncReadExt, duplex, split};
 
-static KEYS: LazyLock<[SigningKey; 4]> =
-    LazyLock::new(|| std::array::from_fn(|n| SigningKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[WorkingKey; 4]> =
+    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
 static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
     KEYS.iter()
@@ -35,7 +35,7 @@ fn registry() -> impl Strategy<Value = Registry> {
 }
 
 fn holding(records: &[Record]) -> Registry {
-    let mut registry = Registry::new(KEYS.iter().map(SigningKey::id));
+    let mut registry = Registry::new(KEYS.iter().map(WorkingKey::id));
 
     for record in records {
         registry.merge(record.clone());
@@ -189,6 +189,32 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
     [&len.to_be_bytes(), bytes].concat()
 }
 
+/// Otherwise a host that restarts and asks everyone at once would get the same
+/// few records from all of them.
+#[test]
+fn two_hosts_that_are_cut_off_have_sent_different_records() {
+    let keys: Vec<_> = (0..40).map(|n| WorkingKey::from_seed(&[n; 32])).collect();
+    let empty = || Registry::new(keys.iter().map(WorkingKey::id));
+    let mut full = empty();
+
+    for key in &keys {
+        full.merge(key.sign(1, b"up").expect("a short value"));
+    }
+
+    let ten = 10
+        * full
+            .iter()
+            .map(|(_, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
+            .max()
+            .unwrap() as u64;
+    let got = [(); 2].map(|()| {
+        let (asking, asked) = (Mutex::new(empty()), Mutex::new(full.clone()));
+        let _cut_off = sync(&asking, &asked, 1 << 20, ten + 4);
+        asking.into_inner().unwrap().digest()
+    });
+    assert_ne!(got[0], got[1]);
+}
+
 #[test]
 fn a_frame_that_claims_to_be_huge_is_refused_unread() {
     let registry = Mutex::new(holding(&[]));
@@ -198,4 +224,10 @@ fn a_frame_that_claims_to_be_huge_is_refused_unread() {
     });
     let error = result.unwrap_err().to_string();
     assert!(error.contains("4294967295"), "{error}");
+}
+
+/// A daemon built today must still answer one built from the first version.
+#[test]
+fn syncs_keep_their_name() {
+    assert_eq!(ALPN, b"band/sync/0");
 }

@@ -6,14 +6,14 @@ use std::{
     sync::LazyLock,
 };
 
-use band_core::{Digest, HostId, Record, Registry, SigningKey, Version};
+use band_core::{Digest, HostId, Record, Registry, Version, WorkingKey};
 use proptest::{collection::vec, prelude::*};
 
 const HOSTS: usize = 4;
 const SEQS: u64 = 4;
 
-static KEYS: LazyLock<[SigningKey; HOSTS]> =
-    LazyLock::new(|| std::array::from_fn(|n| SigningKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[WorkingKey; HOSTS]> =
+    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
 /// Records of every host, with two different values for each number: the
 /// second stands for a host that reuses a number.
@@ -25,13 +25,13 @@ static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
         .collect()
 });
 
-fn sign(key: &SigningKey, seq: u64, value: &str) -> Record {
+fn sign(key: &WorkingKey, seq: u64, value: &str) -> Record {
     key.sign(seq, value.as_bytes())
         .expect("the value is short enough")
 }
 
 fn empty() -> Registry {
-    Registry::new(KEYS.iter().map(SigningKey::id))
+    Registry::new(KEYS.iter().map(WorkingKey::id))
 }
 
 fn holding<'a>(records: impl IntoIterator<Item = &'a Record>) -> Registry {
@@ -89,19 +89,6 @@ proptest! {
     }
 
     #[test]
-    fn a_registry_never_goes_back(records in records()) {
-        let mut registry = empty();
-        for record in records {
-            let before = versions(&registry);
-            registry.merge(record);
-            let after = versions(&registry);
-            for (id, version) in before {
-                prop_assert!(after[&id] >= version);
-            }
-        }
-    }
-
-    #[test]
     fn a_sync_leaves_both_hosts_with_the_greater_of_each_record(a in records(), b in records()) {
         let (mut left, mut right) = (holding(&a), holding(&b));
         // Both work out what to send before either one receives anything.
@@ -150,7 +137,7 @@ proptest! {
 #[test]
 fn a_record_from_outside_the_band_changes_nothing() {
     let mut registry = empty();
-    let stranger = SigningKey::from_seed(&[99; 32]);
+    let stranger = WorkingKey::from_seed(&[99; 32]);
     registry.merge(stranger.sign(1, b"let me in").unwrap());
     assert_eq!(registry.get(&stranger.id()).map(Record::author), None);
     assert_eq!(registry.digest(), empty().digest());

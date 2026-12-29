@@ -45,8 +45,8 @@ pub async fn exchange(
     )?;
     let theirs = Digest::decode(&theirs)?;
     let mut missing = lock(registry).missing_from(&theirs);
-    // If this link never lets an exchange finish, chance still gets every
-    // record across in the end. A fixed order would starve the last ones.
+    // A host that has just started asks many others at once. In a fixed order
+    // they would all send it the same records first.
     missing.shuffle(&mut rand::rng());
 
     let give = async {
