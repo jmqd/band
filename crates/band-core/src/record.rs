@@ -94,6 +94,11 @@ pub struct Version {
 }
 
 impl Version {
+    fn of(seq: u64, value: &[u8]) -> Self {
+        let value_hash = sha256(digest::digest(&SHA256, value));
+        Self { seq, value_hash }
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -139,10 +144,7 @@ impl SigningKey {
 
         Ok(Record {
             author: self.id,
-            version: Version {
-                seq,
-                value_hash: sha256(digest::digest(&SHA256, value)),
-            },
+            version: Version::of(seq, value),
             bytes: bytes.into(),
         })
     }
@@ -215,10 +217,7 @@ impl Record {
 
         Ok(Self {
             author: HostId::of(fields.public_key),
-            version: Version {
-                seq: fields.seq,
-                value_hash: sha256(digest::digest(&SHA256, fields.value)),
-            },
+            version: Version::of(fields.seq, fields.value),
             bytes: bytes.into(),
         })
     }

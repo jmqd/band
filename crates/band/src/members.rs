@@ -1,6 +1,6 @@
-use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, str::FromStr};
+use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use band_core::HostId;
 use iroh::EndpointId;
 
@@ -40,13 +40,13 @@ impl Members {
         let fields: Vec<_> = line.split_whitespace().collect();
 
         let &[id, endpoint, address] = fields.as_slice() else {
-            anyhow::bail!("expected `<host ID> <endpoint ID> <IP:port>`");
+            bail!("expected `<host ID> <endpoint ID> <IP:port>`");
         };
 
         let member = Member {
             id: id.parse()?,
-            endpoint: parse(endpoint, "endpoint ID")?,
-            address: parse(address, "address")?,
+            endpoint: endpoint.parse().context("bad endpoint ID")?,
+            address: address.parse().context("bad address")?,
         };
         ensure!(
             self.by_endpoint(&member.endpoint).is_none(),
@@ -73,9 +73,3 @@ impl Members {
     }
 }
 
-fn parse<T: FromStr>(field: &str, what: &str) -> Result<T>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    field.parse().with_context(|| format!("bad {what}"))
-}

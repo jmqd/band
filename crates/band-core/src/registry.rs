@@ -40,10 +40,8 @@ impl Registry {
     /// Keeps `record` if its author is a member and it is greater than the one
     /// held. Otherwise changes nothing.
     pub fn merge(&mut self, record: Record) {
-        if let Some(held) = self.0.get_mut(&record.author())
-            && Some(record.version()) > held.as_ref().map(Record::version)
-        {
-            *held = Some(record);
+        if let Some(held) = self.0.get_mut(&record.author()) {
+            keep_greater(held, record);
         }
     }
 
@@ -54,7 +52,7 @@ impl Registry {
     }
 
     /// Every member in order of ID, with its record if one has arrived.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&HostId, Option<&Record>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Option<&Record>)> {
         self.0.iter().map(|(id, record)| (id, record.as_ref()))
     }
 
@@ -71,9 +69,21 @@ impl Registry {
         self.0
             .values()
             .flatten()
-            .filter(|record| Some(&record.version()) > digest.0.get(&record.author()))
+            .filter(|record| is_news(record, digest.0.get(&record.author()).copied()))
             .cloned()
             .collect()
+    }
+}
+
+/// Whether a host that holds `held` for the author of `record` would replace
+/// it. Both the sender and the receiver of a sync decide by this.
+fn is_news(record: &Record, held: Option<Version>) -> bool {
+    Some(record.version()) > held
+}
+
+fn keep_greater(held: &mut Option<Record>, record: Record) {
+    if is_news(&record, held.as_ref().map(Record::version)) {
+        *held = Some(record);
     }
 }
 
@@ -126,13 +136,11 @@ fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Version) {
     (HostId::from_bytes(*author), version)
 }
 
-/// Kani checks these for every pair of versions. Records here are empty,
-/// because the registry never looks inside one.
+/// Kani checks these for every version. Records here are empty, because the
+/// registry never looks inside one.
 #[cfg(kani)]
 mod proofs {
     use super::*;
-
-    const ID: HostId = HostId::from_bytes([7; HostId::LEN]);
 
     fn record() -> Record {
         let version = Version {
@@ -140,37 +148,34 @@ mod proofs {
             value_hash: kani::any(),
         };
 
-        Record::unsigned(ID, version)
+        Record::unsigned(HostId::from_bytes([0; HostId::LEN]), version)
     }
 
-    fn holding<const N: usize>(records: [Record; N]) -> Option<Version> {
-        let mut registry = Registry::new([ID]);
+    /// The order of arrival is arbitrary here, so this also says that merging
+    /// is commutative, associative and idempotent.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn the_greatest_record_is_kept_whatever_the_order() {
+        let records = [record(), record(), record()];
+        let versions = records.each_ref().map(Record::version);
+        let mut held = None;
 
         for record in records {
-            registry.merge(record);
+            keep_greater(&mut held, record);
         }
 
-        registry.get(&ID).map(Record::version)
+        let held = held.expect("three records arrived").version();
+        assert!(versions.contains(&held));
+        assert!(versions.iter().all(|version| *version <= held));
     }
 
     #[kani::proof]
     #[kani::unwind(34)]
-    fn a_merge_keeps_the_greater_record_whatever_the_order() {
+    fn a_greater_number_wins_whatever_the_values() {
         let (a, b) = (record(), record());
-        let greater = Some(a.version().max(b.version()));
-        assert_eq!(holding([a.clone(), b.clone()]), greater);
-        assert_eq!(holding([b, a]), greater);
-    }
-
-    #[kani::proof]
-    #[kani::unwind(34)]
-    fn a_host_is_sent_a_record_exactly_when_it_would_keep_it() {
-        let (ours, theirs) = (record(), record());
-        let digest = Digest(BTreeMap::from([(ID, theirs.version())]));
-        let mut registry = Registry::new([ID]);
-        registry.merge(ours.clone());
-        let sent = registry.missing_from(&digest);
-        assert_eq!(!sent.is_empty(), ours.version() > theirs.version());
+        kani::assume(a.version().seq > b.version().seq);
+        assert!(is_news(&a, Some(b.version())));
+        assert!(!is_news(&b, Some(a.version())));
     }
 
     /// A digest is only entries, so one of any length survives too.
