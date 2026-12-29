@@ -19,6 +19,9 @@ band-core = { path = "crates/band-core", version = "0.1.0" }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace.lints.clippy]
 let_underscore_must_use = "warn"
 unused_result_ok = "warn"

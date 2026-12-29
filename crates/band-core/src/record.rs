@@ -28,7 +28,6 @@ use thiserror::Error;
 /// other kind of message.
 const FORMAT: &[u8; 24] = b"band/record/0 ML-DSA-87\n";
 const KEY_LEN: usize = 2592;
-const SEQ_LEN: usize = 8;
 const SIGNATURE_LEN: usize = 4627;
 
 /// Names a host by the hash of its public signing key, so that anyone holding
@@ -46,7 +45,7 @@ impl HostId {
         Self(sha256(hash.finish()))
     }
 
-    pub(crate) fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+    pub(crate) const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
         Self(bytes)
     }
 
@@ -185,17 +184,17 @@ struct Fields<'a> {
 impl<'a> Fields<'a> {
     fn split(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         use DecodeError::{Format, Length};
-        let (signed, signature) = bytes.split_last_chunk().ok_or(Length)?;
-        let rest = signed.strip_prefix(FORMAT).ok_or(Format)?;
+        let rest = bytes.strip_prefix(FORMAT).ok_or(Format)?;
         let (public_key, rest) = rest.split_first_chunk().ok_or(Length)?;
-        let (seq, value) = rest.split_first_chunk::<SEQ_LEN>().ok_or(Length)?;
+        let (seq, rest) = rest.split_first_chunk().ok_or(Length)?;
+        let (value, signature) = rest.split_last_chunk().ok_or(Length)?;
 
         if value.len() > Record::MAX_VALUE_LEN {
             return Err(Length);
         }
 
         Ok(Self {
-            signed,
+            signed: &bytes[..bytes.len() - SIGNATURE_LEN],
             public_key,
             seq: u64::from_be_bytes(*seq),
             value,
@@ -224,6 +223,16 @@ impl Record {
         })
     }
 
+    /// Stands in for a signed record in proofs about the registry.
+    #[cfg(kani)]
+    pub(crate) fn unsigned(author: HostId, version: Version) -> Self {
+        Self {
+            author,
+            version,
+            bytes: Arc::new([]),
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -241,7 +250,7 @@ impl Record {
     }
 }
 
-const VALUE_START: usize = FORMAT.len() + KEY_LEN + SEQ_LEN;
+const VALUE_START: usize = FORMAT.len() + KEY_LEN + size_of::<u64>();
 
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -258,4 +267,46 @@ fn sha256(digest: digest::Digest) -> [u8; 32] {
         .as_ref()
         .try_into()
         .expect("a SHA-256 digest is 32 bytes")
+}
+
+/// Kani checks these for every input within the stated bounds. It cannot see
+/// into the C code that checks signatures, so they stop short of that.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// No bytes make the parser panic, and every field it returns is where the
+    /// format says, so nothing in a record goes unread.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn a_record_splits_into_exactly_its_fields() {
+        let bytes: [u8; Record::MAX_LEN + 1] = kani::any();
+        let len: usize = kani::any_where(|len| *len <= bytes.len());
+        let bytes = &bytes[..len];
+
+        match Fields::split(bytes) {
+            Ok(fields) => {
+                let value_len = fields.value.len();
+                assert!(value_len <= Record::MAX_VALUE_LEN);
+                assert_eq!(len, VALUE_START + value_len + SIGNATURE_LEN);
+                assert_eq!(fields.signed.len(), VALUE_START + value_len);
+                assert_eq!(fields.signed.as_ptr(), bytes.as_ptr());
+                assert_eq!(fields.public_key.as_ptr(), bytes[FORMAT.len()..].as_ptr());
+                assert_eq!(
+                    fields.seq.to_be_bytes(),
+                    bytes[FORMAT.len() + KEY_LEN..VALUE_START]
+                );
+                assert_eq!(fields.value.as_ptr(), bytes[VALUE_START..].as_ptr());
+                assert_eq!(
+                    fields.signature.as_ptr(),
+                    bytes[VALUE_START + value_len..].as_ptr()
+                );
+            }
+            Err(DecodeError::Length) => {}
+            Err(e) => {
+                assert_eq!(e, DecodeError::Format);
+                assert!(!bytes.starts_with(FORMAT));
+            }
+        }
+    }
 }

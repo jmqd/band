@@ -91,15 +91,7 @@ const ENTRY_LEN: usize = HostId::LEN + 8 + 32;
 
 impl Digest {
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.0.len() * ENTRY_LEN);
-
-        for (author, version) in &self.0 {
-            bytes.extend(author.as_bytes());
-            bytes.extend(version.seq.to_be_bytes());
-            bytes.extend(version.value_hash);
-        }
-
-        bytes
+        self.0.iter().map(encode_entry).collect::<Vec<_>>().concat()
     }
 
     /// Trusts nothing but the length. A digest that misstates what its sender
@@ -113,6 +105,16 @@ impl Digest {
     }
 }
 
+fn encode_entry((author, version): (&HostId, &Version)) -> [u8; ENTRY_LEN] {
+    let mut entry = [0; ENTRY_LEN];
+    let (id, rest) = entry.split_at_mut(HostId::LEN);
+    let (seq, value_hash) = rest.split_at_mut(size_of::<u64>());
+    id.copy_from_slice(author.as_bytes());
+    seq.copy_from_slice(&version.seq.to_be_bytes());
+    value_hash.copy_from_slice(&version.value_hash);
+    entry
+}
+
 fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Version) {
     let (author, rest) = entry.split_first_chunk().expect("an entry holds an ID");
     let (seq, value_hash) = rest.split_first_chunk().expect("an entry holds a number");
@@ -122,4 +124,61 @@ fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Version) {
     };
 
     (HostId::from_bytes(*author), version)
+}
+
+/// Kani checks these for every pair of versions. Records here are empty,
+/// because the registry never looks inside one.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const ID: HostId = HostId::from_bytes([7; HostId::LEN]);
+
+    fn record() -> Record {
+        let version = Version {
+            seq: kani::any(),
+            value_hash: kani::any(),
+        };
+
+        Record::unsigned(ID, version)
+    }
+
+    fn holding<const N: usize>(records: [Record; N]) -> Option<Version> {
+        let mut registry = Registry::new([ID]);
+
+        for record in records {
+            registry.merge(record);
+        }
+
+        registry.get(&ID).map(Record::version)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn a_merge_keeps_the_greater_record_whatever_the_order() {
+        let (a, b) = (record(), record());
+        let greater = Some(a.version().max(b.version()));
+        assert_eq!(holding([a.clone(), b.clone()]), greater);
+        assert_eq!(holding([b, a]), greater);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn a_host_is_sent_a_record_exactly_when_it_would_keep_it() {
+        let (ours, theirs) = (record(), record());
+        let digest = Digest(BTreeMap::from([(ID, theirs.version())]));
+        let mut registry = Registry::new([ID]);
+        registry.merge(ours.clone());
+        let sent = registry.missing_from(&digest);
+        assert_eq!(!sent.is_empty(), ours.version() > theirs.version());
+    }
+
+    /// A digest is only entries, so one of any length survives too.
+    #[kani::proof]
+    #[kani::unwind(73)]
+    fn a_digest_entry_survives_the_wire() {
+        let entry: [u8; ENTRY_LEN] = kani::any();
+        let (author, version) = decode_entry(&entry);
+        assert_eq!(encode_entry((&author, &version)), entry);
+    }
 }
