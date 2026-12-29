@@ -157,7 +157,7 @@
 
 <div class="masthead">
   <h1 class="title">Principles &amp; Design</h1>
-  <p class="post-meta">band · draft of 29 December 2026 · only step 1, ping, is built</p>
+  <p class="post-meta">band · draft of 30 December 2026 · steps 1, 2 and 4 are built</p>
 </div>
 
 <section id="background">
@@ -229,7 +229,7 @@
     <tr><td class="n">1</td><td class="name">Authenticated channel</td><td>A direct connection reaches the holder of a known key.</td></tr>
     <tr><td class="n">2</td><td class="name">Signed statement</td><td>A relayed or stored fact was written by its author.</td></tr>
     <tr><td class="n">3</td><td class="name">Admission</td><td>The author is a member, with its role fixed by a certificate from the root.</td></tr>
-    <tr><td class="n">4</td><td class="name">Monotone store</td><td>For each author, the record with the highest sequence number wins. Altered records are always rejected, and hosts reach the same state once they can talk. A host never knows that its copy is the latest.</td></tr>
+    <tr><td class="n">4</td><td class="name">Monotone store</td><td>For each author, the record with the highest sequence number wins, and a hash of the value breaks a tie. Altered records are always rejected, and hosts reach the same state once they can talk. A host never knows that its copy is the latest.</td></tr>
     <tr><td class="n">5</td><td class="name">Failure detector</td><td>A local guess about who is alive. It says when to try, never whether it is safe.</td></tr>
     <tr><td class="n">6</td><td class="name">Compare-and-swap register</td><td>One value with a version number. A write succeeds only if the value has not changed since it was read, so updates form one chain. This is safe because majorities overlap and voters save to disk. It makes progress only while a majority responds in time.</td></tr>
   </tbody>
@@ -286,13 +286,13 @@
 <section id="sequencing">
 <h2>Implementation Sequencing</h2>
 
-<p>Each step is useful by itself, and the next one builds on it. The store, the register and the semaphore with expiry each need a specification in TLA+, which a machine can check, before they are built.</p>
+<p>Each step is useful by itself, and the next one builds on it. The register and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean.</p>
 
 <ol>
   <li><strong>Ping:</strong> a host dials every member by key and gets a pong from each, and only listed members are answered. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
-  <li><strong>Signed record:</strong> a host can write and verify a statement about itself, with the algorithm tagged.</li>
-  <li><strong>Admission:</strong> the root certifies members, and only a member’s records count.</li>
-  <li><strong>Sync:</strong> two hosts compare the highest sequence number each holds per author and send what the other lacks.</li>
+  <li><strong>Signed record:</strong> a host can write and verify a statement about itself, signed with ML-DSA-87. There is no identity key yet, so for now a host’s ID is the hash of its working key.</li>
+  <li><strong>Admission:</strong> the root certifies members, and only a member’s records count. Until then the members file decides.</li>
+  <li><strong>Sync:</strong> every second, each host picks another in random order. The two compare the versions they hold for each author, and each sends what the other lacks. Only a host’s own record goes to its disk; it relearns the rest. Each sync lists the whole band, so for now a band has at most 1,000 hosts.</li>
   <li><strong>Liveness:</strong> each record carries a heartbeat, and each host runs a failure detector. Steps 1 to 5 yield the live member view.</li>
   <li><strong>Watch:</strong> other programs on the host can follow changes through a local socket API.</li>
   <li><strong>Rank and soft claims:</strong> hosts can run about N copies of a service without a quorum.</li>
@@ -307,7 +307,8 @@
 <h4>Open questions</h4>
 <ul>
   <li><strong>When does a one-off command release its claim?</strong> <code>systemctl reboot</code> returns before the host goes down, so releasing when the command exits would let two hosts reboot at once. Releasing by expiry recovers by itself, but a slow boot lets a second host go down, and a bad update keeps spreading. Releasing once the host is back up is safe, and a host that never returns stops the rollout until someone clears its claim. Working answer: release on exit by default, and once the host is back up for reboots, as <a href="https://coreos.github.io/zincati/development/fleetlock/protocol/">FleetLock</a> does.</li>
-  <li><strong>Can everything reach security category 5, the highest?</strong> The identity key and the key exchange already do. The working key can use <a href="https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf">ML-DSA-87</a>, whose signatures are 4,627 bytes. Four gaps remain. Hosts prefer AES-256 for traffic but cannot require it, because iroh 1.7 and rustls 0.23 insist that AES-128 (category 1) is also offered. A <a href="https://github.com/rustls/rustls/pull/3559">proposed rustls change</a> removes that rule. A 32-byte hash resists forgery at that level but not collisions, which need 64 bytes. iroh’s Ed25519 key is not post-quantum, so it must never be the only proof of identity. Any relay must accept the same key exchange.</li>
+  <li><strong>Can everything reach security category 5, the highest?</strong> The key exchange already does, and so does the working key, which uses <a href="https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf">ML-DSA-87</a>. The identity key will. Four gaps remain. Hosts prefer AES-256 for traffic but cannot require it, because iroh 1.7 and rustls 0.23 insist that AES-128 (category 1) is also offered. A <a href="https://github.com/rustls/rustls/pull/3559">proposed rustls change</a> removes that rule. A 32-byte hash resists forgery at that level but not collisions, which need 64 bytes. iroh’s Ed25519 key is not post-quantum, so it must never be the only proof of identity. Any relay must accept the same key exchange.</li>
+  <li><strong>How often should hosts sync?</strong> Once a second brings news to 100 hosts in about 4 s, but costs each host about 90 GB a month even when nothing changes, mostly to open connections. That is nothing on a local network and real money between clouds. A longer wait costs less and spreads news more slowly. Keeping connections open costs less too, but adds state to manage.</li>
   <li><strong>How do rank and fit combine into one wait?</strong> Rank alone spreads work evenly but ignores how full a host is. Fit alone favours the best host, but similar hosts bid at the same moment and crowd onto the same machine. Working answer: fit sets a coarse wait in a few steps, and rank orders the hosts within a step. The cost is a longer wait when the best hosts are down.</li>
   <li><strong>Is there one voter set, or one for each region?</strong> One set is simpler to run, but a region cut off from the majority can claim nothing, and every claim crosses regions. A set for each region keeps regional claims fast and working, but needs at least three voters in each region to survive the loss of one. Principle 5 assumes regional sets.</li>
   <li><strong>How is a claim with several holders fenced?</strong> One highest token cannot work, because it rejects holders that joined earlier. Splitting the slot into numbered seats, each with one holder and its own token, would work, but the resource must then track a token for each seat. Until this is settled, such claims rest on expiry alone.</li>
