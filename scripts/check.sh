@@ -24,7 +24,11 @@ Usage: ${0##*/} [CHECK...]
   fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
   e2e    containers on a hostile network and a failing disk; needs Docker
 
-With no CHECK, runs them all in this order.
+With no CHECK, runs them all in this order. One more takes half an hour and
+runs only by name:
+
+  mutants  breaks the code in every small way, and lists the breaks that
+           no test notices
 EOF
 }
 
@@ -73,6 +77,13 @@ e2e() {
 		--ignored --nocapture
 }
 
+# Kani and not `cargo test` runs the proofs, so breaking those shows nothing.
+mutants() {
+	need_cmd cargo-mutants
+	ensure cargo mutants --workspace --test-workspace=true --jobs 3 \
+		--exclude-re 'proofs::|Record::unsigned' --output target
+}
+
 main() {
 	need_cmd cargo
 	ROOT=$(cd "$(dirname "$0")/.." && pwd) || err "cannot find the repository"
@@ -81,7 +92,7 @@ main() {
 	[ $# -gt 0 ] || set -- lint test kani lean fuzz e2e
 	for check in "$@"; do
 		case $check in
-		lint | kani | lean | fuzz | e2e) ;;
+		lint | kani | lean | fuzz | e2e | mutants) ;;
 		test) check=run_tests ;;
 		-h)
 			usage
