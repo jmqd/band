@@ -3,7 +3,8 @@
 #
 # The container tests make Docker networks and containers named band-e2e, and
 # remove them again, along with any that an interrupted run left. The image
-# stays. BAND_CHAOS_SEED and BAND_CHAOS_STEPS repeat or lengthen the random one.
+# and a volume with the Linux build, band-linux-target, stay. BAND_CHAOS_SEED
+# and BAND_CHAOS_STEPS repeat or lengthen the random test.
 #
 # `nix develop` provides every tool but Docker, Rust and Kani. Kani comes from
 # `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
@@ -19,6 +20,7 @@ Usage: ${0##*/} [CHECK...]
 
   lint   formatting, clippy and shellcheck
   test   unit, property and process tests
+  linux  the same tests in a Linux container; needs Docker
   kani   proofs about the record and registry code
   lean   proofs about a model of a whole band
   fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
@@ -71,9 +73,23 @@ fuzz() {
 		-max_total_time="$FUZZ_SECONDS" -max_len=20000 -len_control=0
 }
 
-e2e() {
+need_docker() {
 	need_cmd docker
 	docker version >/dev/null 2>&1 || err "Docker is not running"
+}
+
+# Uses the image that the Dockerfile pins to build band.
+linux() {
+	need_docker
+	image=$(sed -n 's/^FROM \(rust:[^ ]*\) AS build$/\1/p' e2e/Dockerfile)
+	[ -n "$image" ] || err "cannot find the Rust image in e2e/Dockerfile"
+	ensure docker run --rm --init --volume "$ROOT:/src:ro" --workdir /src \
+		--volume band-linux-target:/target --env CARGO_TARGET_DIR=/target \
+		"$image" cargo test --locked --quiet
+}
+
+e2e() {
+	need_docker
 	docker ps --all --quiet --filter ancestor=band-e2e |
 		xargs docker rm --force >/dev/null 2>&1
 	docker network ls --quiet --filter name=band-e2e- |
@@ -96,10 +112,10 @@ main() {
 	ROOT=$(cd "$(dirname "$0")/.." && pwd) || err "cannot find the repository"
 	ensure cd "$ROOT"
 
-	[ $# -gt 0 ] || set -- lint test kani lean fuzz e2e
+	[ $# -gt 0 ] || set -- lint test linux kani lean fuzz e2e
 	for check in "$@"; do
 		case $check in
-		lint | kani | lean | fuzz | e2e | mutants) ;;
+		lint | linux | kani | lean | fuzz | e2e | mutants) ;;
 		test) check=run_tests ;;
 		-h)
 			usage

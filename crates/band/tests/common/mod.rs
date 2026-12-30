@@ -119,9 +119,7 @@ impl Running {
 
     /// Asks the daemon to stop, and checks that it does.
     pub fn stops(mut self) {
-        let pid = self.0.id().to_string();
-        let sent = Command::new("kill").arg(pid).status().expect("kill runs");
-        assert!(sent.success());
+        assert!(terminate(self.0.id()));
         let exit = eventually("the daemon stops", || {
             self.0.try_wait().expect("the daemon can be waited for")
         });
@@ -148,14 +146,14 @@ impl Host {
         let mut command = self.command(name, input);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = command.spawn().expect("band runs");
-        let pid = child.id().to_string();
+        let pid = child.id();
         let (done, output) = mpsc::channel();
         thread::spawn(move || done.send(child.wait_with_output()));
 
         match output.recv_timeout(PATIENCE) {
             Ok(output) => output.expect("the command can be waited for"),
             Err(_) => {
-                drop(Command::new("kill").arg(pid).status());
+                terminate(pid);
                 panic!("`band {name}` got no answer")
             }
         }
@@ -198,6 +196,15 @@ pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Sends SIGTERM through the shell, because small Linux images have no `kill`
+/// program.
+fn terminate(pid: u32) -> bool {
+    let kill = Command::new("sh")
+        .args(["-c", &format!("kill {pid}")])
+        .status();
+    kill.expect("sh runs").success()
 }
 
 pub fn stdout(output: &Output) -> String {
