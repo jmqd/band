@@ -120,7 +120,9 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
         .peers()
         .map(|&peer| daemon.clone().gossip(peer))
         .collect();
-    tasks.spawn(daemon.clone().pass_on_news());
+    // Subscribing here, before the first beat, means that no news is missed.
+    let news = daemon.news.subscribe();
+    tasks.spawn(daemon.clone().pass_on_news(news));
     tasks.spawn(daemon.clone().keep_time());
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
@@ -296,8 +298,7 @@ impl Daemon {
         });
     }
 
-    async fn pass_on_news(self: Arc<Self>) {
-        let mut news = self.news.subscribe();
+    async fn pass_on_news(self: Arc<Self>, mut news: watch::Receiver<u64>) {
         let mut rounds = interval(NEWS_INTERVAL);
         rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
