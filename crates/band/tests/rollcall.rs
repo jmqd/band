@@ -16,7 +16,12 @@ fn every_member_answers_a_roll_call_from_any_host() {
         assert!(output.status.success(), "{text}");
 
         for host in &hosts {
-            assert!(line_about(&text, host).starts_with("pong "), "{text}");
+            let answer = if std::ptr::eq(host, from) {
+                " this host"
+            } else {
+                " answered "
+            };
+            assert!(line_about(&text, host).contains(answer), "{text}");
         }
     }
 }
@@ -32,8 +37,14 @@ fn a_dead_member_is_reported_and_the_others_still_answer() {
     let output = hosts[0].ask("rollcall", &[]);
     let text = stdout(&output);
     assert!(!output.status.success(), "{text}");
-    assert!(line_about(&text, &hosts[1]).starts_with("pong "), "{text}");
-    assert!(line_about(&text, &hosts[2]).starts_with("lost "), "{text}");
+    assert!(
+        line_about(&text, &hosts[1]).contains(" answered "),
+        "{text}"
+    );
+    assert!(
+        line_about(&text, &hosts[2]).contains(" unanswered "),
+        "{text}"
+    );
 }
 
 #[test]
@@ -49,7 +60,11 @@ fn a_host_outside_the_band_gets_no_answer() {
         let output = stranger.ask("rollcall", &[]);
         let text = stdout(&output);
         assert!(!output.status.success(), "{text}");
-        assert!(line_about(&text, &member).starts_with("lost "), "{text}");
+        assert!(
+            line_about(&text, &member).contains(" unanswered "),
+            "{text}"
+        );
+
         // On a slow machine the refusal can come too late the first time.
         text.contains("not a member").then_some(())
     });

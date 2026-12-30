@@ -623,7 +623,7 @@ impl Daemon {
         for &member in self.members.iter() {
             if member.id == self.id() {
                 answered += 1;
-                let line = format!("pong {} this host\n", member.id);
+                let line = format!("{} this host\n", member.id);
                 write.write_all(line.as_bytes()).await?;
                 continue;
             }
@@ -635,9 +635,9 @@ impl Daemon {
             let line = match result {
                 Ok(took) => {
                     answered += 1;
-                    format!("pong {id} {:.2} ms\n", took.as_secs_f64() * 1e3)
+                    format!("{id} answered {:.2} ms\n", took.as_secs_f64() * 1e3)
                 }
-                Err(e) => format!("lost {id} {}\n", one_line(&e)),
+                Err(e) => format!("{id} unanswered {}\n", one_line(&e)),
             };
             write.write_all(line.as_bytes()).await?;
         }

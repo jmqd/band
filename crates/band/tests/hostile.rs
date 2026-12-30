@@ -33,7 +33,7 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
 
     let rollcall = tokio::task::spawn_blocking(move || {
         let rollcall = hosts[0].ask("rollcall", &[]);
-        assert!(line_about(&stdout(&rollcall), &hosts[1]).starts_with("lost "));
+        assert!(line_about(&stdout(&rollcall), &hosts[1]).contains(" unanswered "));
         rollcall
     });
     let rollcall = rollcall.await.unwrap();
@@ -72,7 +72,7 @@ async fn a_flood_keeps_strangers_out_and_members_in() {
     let rollcall = caller.ask("rollcall", &[]);
     let answer = stdout(&rollcall);
     assert!(
-        line_about(&answer, flooded).starts_with("pong "),
+        line_about(&answer, flooded).contains(" answered "),
         "{rollcall:?}"
     );
 }
