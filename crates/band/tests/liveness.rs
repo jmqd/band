@@ -87,17 +87,32 @@ fn a_host_that_dies_is_found_out_and_welcomed_back() {
 
     assert_eq!(hosts[0].liveness_of(&hosts[1]), "alive");
 
-    let log = dir.path().join("log");
-    let mut back = hosts[2].daemon(&members);
-    let _back = Running::start(back.stderr(File::create(&log).unwrap()));
+    let _back = hosts[2].run(&members);
 
     for observer in &hosts {
         observer.eventually_sees(&hosts[2], "alive");
     }
+}
 
-    // Its clock put the new session above the last one.
-    let log = fs::read_to_string(&log).unwrap();
-    assert!(!log.contains("clock"), "{log}");
+/// Its clock puts each session above the last. If it did not, the greater hash
+/// would win, and some restart out of several would find itself superseded.
+#[test]
+fn a_host_that_restarts_opens_a_later_session_at_once() {
+    let dir = TempDir::new().unwrap();
+    let [host, witness]: [Host; 2] = hosts(&dir);
+    let members = members(&dir, "members", &[&host, &witness]);
+    let _witness = witness.run(&members);
+
+    for run in 0..6 {
+        let log = dir.path().join(format!("log-{run}"));
+        let mut daemon = host.daemon(&members);
+        let _running = Running::start(daemon.stderr(File::create(&log).unwrap()));
+        // By then the witness has told it of its last session.
+        host.eventually_sees(&witness, "alive");
+        thread::sleep(Duration::from_millis(1500));
+        let log = fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("a later session of this host"), "{log}");
+    }
 }
 
 /// Answers calls to a host in its place, and counts them.
