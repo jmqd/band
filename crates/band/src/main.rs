@@ -49,20 +49,22 @@ enum Command {
     },
     /// Call every member directly and print who answers. Fails unless all do.
     Rollcall(HomeArg),
-    /// Replace what this host says about itself, and print the new record's
-    /// sequence number. The other members learn of it by gossip.
+    /// Replace what this host says about itself, and print the time that goes
+    /// with it. The other members learn of it by gossip.
     ///
-    /// After restoring the home from a backup, wait until `band members` shows
-    /// this host's latest record. Until then the band may discard a new one.
+    /// The latest time wins, so a host restored from a backup can announce at
+    /// once if its clock is right. If it is behind, wait until `band members`
+    /// shows this host's last announcement, or the band may ignore a new one.
     Announce {
         #[command(flatten)]
         home: HomeArg,
         value: String,
     },
     /// List what the local daemon knows of every member: its ID, then
-    /// `alive`, `silent`, `left` or `unknown`, then its record's sequence
-    /// number and value, or `-` if none has arrived. Hosts judge for
-    /// themselves who is alive, and can be wrong.
+    /// `alive`, `silent`, `left` or `unknown`, then the time and value of its
+    /// last announcement, or `-` if none has arrived. Hosts judge for
+    /// themselves who is alive, and can be wrong. The time is by the host's own
+    /// clock.
     Members(HomeArg),
 }
 

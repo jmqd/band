@@ -129,8 +129,8 @@ impl Heart {
         now: u64,
         secret: [u8; 32],
     ) -> Self {
-        let held = registry.heartbeat(&key.id());
-        let number = held.map_or(now, |held| now.max(held.session.seq() + 1));
+        let held = registry.heartbeat(&key.id()).map(|held| held.session);
+        let number = Version::next_seq(held, now);
         let chain = std::iter::successors(Some(Link(secret)), |link| Some(link.previous()));
         let mut links: Vec<_> = chain.take(usize::from(CHAIN_LEN) + 1).collect();
         let anchor = links.pop().expect("a chain ends in its anchor");

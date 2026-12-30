@@ -97,7 +97,7 @@ wait_ready() {
 # Waits until the first host has heard from the last one.
 wait_known() {
 	tries=0
-	until "$BAND" members --home "$DIR/1" | grep -q ' 1 hello$'; do
+	until "$BAND" members --home "$DIR/1" | grep -q ' hello$'; do
 		tries=$((tries + 1))
 		[ "$tries" -le 300 ] || err "the record did not arrive within 30 s"
 		sleep 0.1

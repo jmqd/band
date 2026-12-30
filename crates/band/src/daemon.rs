@@ -23,6 +23,7 @@ use iroh::{
 };
 use rand::seq::SliceRandom;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -205,17 +206,17 @@ impl Daemon {
     }
 
     /// Signs `value` as this host's newest record and returns its sequence
-    /// number. Other hosts learn of it by gossip.
+    /// number, which is the time. Other hosts learn of it by gossip.
     fn announce(&self, value: &[u8]) -> Result<u64> {
         // Waiting would pile announcements up behind a disk that never answers.
         let Ok(home) = self.home.try_lock() else {
             bail!("an earlier announcement is still being saved");
         };
 
-        let seq = lock(&self.registry).next_seq(&self.id());
+        let seq = lock(&self.registry).next_seq(&self.id(), now());
         let record = self.working_key.sign(seq, value)?;
         // The disk comes first. If another host could see the record before a
-        // crash lost it, this host would reuse the number.
+        // crash lost it, this host might use the number again.
         home.save(&record)?;
         ensure!(
             lock(&self.registry).merge(record),
@@ -574,7 +575,7 @@ impl Daemon {
 
                 tokio::task::spawn_blocking(move || daemon.announce(&input))
                     .await?
-                    .map(|seq| seq.to_string())
+                    .map(time_of)
             }
             "members" => {
                 write.write_all(self.list_members().as_bytes()).await?;
@@ -603,7 +604,7 @@ impl Daemon {
                 match record {
                     Some(record) => format!(
                         "{id} {liveness} {} {}\n",
-                        record.version().seq(),
+                        time_of(record.version().seq()),
                         record.value().escape_ascii()
                     ),
                     None => format!("{id} {liveness} -\n"),
@@ -655,6 +656,26 @@ fn now() -> u64 {
     UNIX_EPOCH
         .elapsed()
         .map_or(0, |time| time.as_millis() as u64)
+}
+
+/// Prints a sequence number as the time it stands for, at a fixed width. Its
+/// author may have signed any number, and one too great for a date stays one.
+fn time_of(seq: u64) -> String {
+    let nanoseconds = i128::from(seq) * 1_000_000;
+
+    match OffsetDateTime::from_unix_timestamp_nanos(nanoseconds) {
+        Ok(time) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            time.year(),
+            u8::from(time.month()),
+            time.day(),
+            time.hour(),
+            time.minute(),
+            time.second(),
+            time.millisecond()
+        ),
+        Err(_) => seq.to_string(),
+    }
 }
 
 async fn in_time<T>(

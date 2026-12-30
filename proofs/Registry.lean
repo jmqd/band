@@ -249,10 +249,10 @@ def update {β : Type} (f : Host → β) (h : Host) (b : β) : Host → β :=
 
 def Band.start : Band Host Value := ⟨fun _ => .empty, fun _ => none, []⟩
 
-/-- The sequence number that `h` gives its next record. -/
+/-- The least sequence number that `h` may give its next record. -/
 def Band.nextSeq (b : Band Host Value) (h : Host) : Nat :=
   match b.registry h h with
-  | none => 1
+  | none => 0
   | some r => r.seq + 1
 
 /-- The registry a daemon starts with. -/
@@ -262,9 +262,10 @@ def Band.fromDisk (b : Band Host Value) (h : Host) : Registry Host Value :=
   | some r => Registry.empty.merge hash r
 
 /-- Everything that can happen. A sync is a run of `receive` steps. The network
-chooses which announced records arrive, where, when and how often. -/
+chooses which announced records arrive, where, when and how often. A host's
+clock chooses its next number, however wrong it is, but never one too low. -/
 inductive Step : Band Host Value → Band Host Value → Prop
-  | announce (b h r) : r.author = h → r.seq = b.nextSeq h →
+  | announce (b h r) : r.author = h → b.nextSeq h ≤ r.seq →
       Step b { registry := update b.registry h ((b.registry h).merge hash r)
                disk := update b.disk h (some r)
                announced := r :: b.announced }
@@ -348,7 +349,7 @@ theorem Sound.receive {b : Band Host Value} (s : Sound hash b) (h : Host)
   unique := s.unique
 
 theorem Sound.announce {b : Band Host Value} (s : Sound hash b) {h : Host}
-    {r : Record Host Value} (own : r.author = h) (next : r.seq = b.nextSeq h) :
+    {r : Record Host Value} (own : r.author = h) (next : b.nextSeq h ≤ r.seq) :
     Sound hash { registry := update b.registry h ((b.registry h).merge hash r)
                  disk := update b.disk h (some r)
                  announced := r :: b.announced } := by
@@ -357,6 +358,7 @@ theorem Sound.announce {b : Band Host Value} (s : Sound hash b) {h : Host}
     unfold Band.nextSeq at next
     unfold Registry.digest
     split at next <;> simp_all [Less, Record.version]
+    omega
   constructor
   · intro x
     simp only [update]; split
@@ -397,14 +399,14 @@ theorem Sound.announce {b : Band Host Value} (s : Sound hash b) {h : Host}
       | head => rfl
       | tail _ hq =>
         have := s.next_is_new hq
-        rw [← author, ← next, seq] at this
-        exact absurd this (Nat.lt_irrefl _)
+        rw [← author] at this
+        omega
     | tail _ hp =>
       cases hq with
       | head =>
         have := s.next_is_new hp
-        rw [author, ← next, seq] at this
-        exact absurd this (Nat.lt_irrefl _)
+        rw [author] at this
+        omega
       | tail _ hq => exact s.unique p q hp hq author seq
 
 theorem Sound.crash {b : Band Host Value} (s : Sound hash b) (h : Host) :

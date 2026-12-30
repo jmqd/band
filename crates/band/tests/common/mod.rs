@@ -187,15 +187,15 @@ impl Host {
         finish(self.command(name, input))
     }
 
-    /// Announcees `value` and returns its sequence number.
-    pub fn announce(&self, value: &str) -> u64 {
+    /// Announces `value` and returns its time, which sorts as text.
+    pub fn announce(&self, value: &str) -> String {
         let output = self.ask("announce", &[value]);
         assert!(output.status.success(), "{output:?}");
-        stdout(&output).trim().parse().expect("a sequence number")
+        stdout(&output).trim().to_owned()
     }
 
     /// What this host's daemon knows of `about`: whether it is up, and then
-    /// `<sequence> <value>` or `-`.
+    /// `<time> <value>` or `-`.
     fn view_of(&self, about: &Host) -> [String; 2] {
         let output = self.ask("members", &[]);
         assert!(output.status.success(), "{output:?}");
@@ -208,6 +208,13 @@ impl Host {
     pub fn record_of(&self, about: &Host) -> String {
         let [_, record] = self.view_of(about);
         record
+    }
+
+    /// The value alone, or `-`.
+    pub fn value_of(&self, about: &Host) -> String {
+        let record = self.record_of(about);
+        let value = record.split_once(' ').map(|(_, value)| value.to_owned());
+        value.unwrap_or(record)
     }
 
     pub fn liveness_of(&self, about: &Host) -> String {
@@ -223,7 +230,7 @@ impl Host {
 
     pub fn eventually_knows(&self, about: &Host, expected: &str) {
         eventually(&format!("a host learns {expected:?}"), || {
-            (self.record_of(about) == expected).then_some(())
+            (self.value_of(about) == expected).then_some(())
         });
     }
 }

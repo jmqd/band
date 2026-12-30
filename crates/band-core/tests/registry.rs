@@ -145,9 +145,8 @@ fn a_record_from_outside_the_band_changes_nothing() {
 
 #[derive(Clone, Debug)]
 enum Step {
-    Announce {
-        host: usize,
-    },
+    /// The host's clock may say anything.
+    Announce { host: usize, now: u64 },
     /// `from` answers a digest of `to`, but only the records that `arrives`
     /// marks get there.
     Send {
@@ -161,20 +160,16 @@ enum Step {
         to: usize,
     },
     /// The host keeps its disk, which holds only its own latest record.
-    Crash {
-        host: usize,
-    },
+    Crash { host: usize },
     /// The host comes back from a backup of its disk taken at the start.
-    Rollback {
-        host: usize,
-    },
+    Rollback { host: usize },
 }
 
 fn step() -> impl Strategy<Value = Step> {
     let host = || 0..HOSTS;
 
     prop_oneof![
-        3 => host().prop_map(|host| Step::Announce { host }),
+        3 => (host(), 0..20u64).prop_map(|(host, now)| Step::Announce { host, now }),
         6 => (host(), host(), any::<[bool; HOSTS]>())
             .prop_map(|(from, to, arrives)| Step::Send { from, to, arrives }),
         2 => (any::<prop::sample::Index>(), host())
@@ -209,12 +204,12 @@ impl Band {
 
     fn take(&mut self, step: Step) {
         match step {
-            Step::Announce { host } => {
+            Step::Announce { host, now } => {
                 let key = &KEYS[host];
                 let host = &mut self.hosts[host];
                 // The value is unique, so a reused number is a real conflict.
                 let value = self.announced.len().to_string();
-                let record = sign(key, host.registry.next_seq(&key.id()), &value);
+                let record = sign(key, host.registry.next_seq(&key.id(), now), &value);
                 host.disk = Some(record.clone());
                 host.registry.merge(record.clone());
                 self.announced.push(record);

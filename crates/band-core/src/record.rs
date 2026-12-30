@@ -116,8 +116,8 @@ impl FromStr for HostId {
 /// everywhere.
 ///
 /// The sequence number decides. The hash matters only when an author reuses a
-/// number, as a host restored from an old backup can: it still makes every
-/// host settle on the same one of the two records.
+/// number, as a host with a wrong clock can once it is restored from an old
+/// backup: it still makes every host settle on the same one of the two records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub(crate) seq: u64,
@@ -134,6 +134,15 @@ impl Version {
 
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// The number for an author's next record, if `held` is its last: the
+    /// time `now`, in milliseconds since 1970, unless that is not greater.
+    ///
+    /// The clock is for an author that has forgotten its last record. If the
+    /// clock is wrong too, the band sends that record back in the end.
+    pub(crate) fn next_seq(held: Option<Self>, now: u64) -> u64 {
+        held.map_or(now, |held| now.max(held.seq + 1))
     }
 }
 

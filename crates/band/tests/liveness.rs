@@ -47,7 +47,7 @@ fn news_does_not_wait_for_the_regular_sync() {
     let [first, others @ ..] = &hosts;
     first.announce("hear, hear");
     eventually_all_but_one("the value spreads", others, |host| {
-        host.record_of(first) == "1 hear, hear"
+        host.value_of(first) == "hear, hear"
     });
 
     // A host that leaves says so, and one that returns does too.
@@ -57,7 +57,7 @@ fn news_does_not_wait_for_the_regular_sync() {
     });
     others[0].announce("missed it");
     eventually_all_but_one("the other value spreads", others, |host| {
-        host.record_of(&others[0]) == "1 missed it"
+        host.value_of(&others[0]) == "missed it"
     });
 
     let _back = Running::start(&mut first.daemon_every(NEVER, &members));
@@ -65,7 +65,7 @@ fn news_does_not_wait_for_the_regular_sync() {
         host.liveness_of(first) == "alive"
     });
     // It catches up at once too.
-    first.eventually_knows(&others[0], "1 missed it");
+    first.eventually_knows(&others[0], "missed it");
 }
 
 #[test]

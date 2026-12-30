@@ -113,23 +113,21 @@ impl Host {
         docker(&[&call, rest].concat())
     }
 
-    /// Returns the sequence number if the daemon confirmed the record.
-    fn try_announce(&self, value: &str) -> Option<u64> {
+    /// Returns the record's time, which sorts as text, if the daemon confirmed
+    /// it.
+    fn try_announce(&self, value: &str) -> Option<String> {
         let output = self.band(&["announce", value]);
-        let seq = String::from_utf8(output.stdout).expect("output is text");
+        let time = String::from_utf8(output.stdout).expect("output is text");
 
-        output
-            .status
-            .success()
-            .then(|| seq.trim().parse().expect("a sequence number"))
+        output.status.success().then(|| time.trim().to_owned())
     }
 
-    fn announce(&self, value: &str) -> u64 {
-        eventually("an announcement succeeds", || self.try_announce(value))
+    fn announce(&self, value: &str) {
+        eventually("an announcement succeeds", || self.try_announce(value));
     }
 
     /// What this host makes of `about`: whether it is up, and then
-    /// `<sequence> <value>`, or `-` if it has no record. `None` if the daemon
+    /// `<time> <value>`, or `-` if it has no record. `None` if the daemon
     /// does not answer or `about` is not in its band.
     fn view_of(&self, about: &Host) -> Option<(String, String)> {
         let output = self.band(&["members"]);
@@ -144,6 +142,13 @@ impl Host {
         Some(self.view_of(about)?.1)
     }
 
+    /// The value alone, or `-`.
+    fn value_of(&self, about: &Host) -> Option<String> {
+        let record = self.record_of(about)?;
+        let value = record.split_once(' ').map(|(_, value)| value.to_owned());
+        Some(value.unwrap_or(record))
+    }
+
     fn eventually_sees(&self, about: &Host, expected: &str) {
         eventually(&format!("{} sees {expected}", self.address), || {
             (self.view_of(about)?.0 == expected).then_some(())
@@ -152,7 +157,7 @@ impl Host {
 
     fn eventually_knows(&self, about: &Host, expected: &str) {
         eventually(&format!("{} learns {expected:?}", self.address), || {
-            (self.record_of(about)? == expected).then_some(())
+            (self.value_of(about)? == expected).then_some(())
         });
     }
 
@@ -287,23 +292,23 @@ fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
     };
 
     a.announce("before");
-    band.eventually_all_know(a, "1 before");
+    band.eventually_all_know(a, "before");
 
     band.split(&[0, 1]);
     a.announce("during");
     e.announce("other side");
-    b.eventually_knows(a, "2 during");
+    b.eventually_knows(a, "during");
 
     for host in [c, d] {
-        host.eventually_knows(e, "1 other side");
-        assert_eq!(host.record_of(a).as_deref(), Some("1 before"));
+        host.eventually_knows(e, "other side");
+        assert_eq!(host.value_of(a).as_deref(), Some("before"));
     }
 
     assert_eq!(a.record_of(e).as_deref(), Some("-"));
 
     band.hosts.iter().for_each(Host::mend);
-    band.eventually_all_know(a, "2 during");
-    band.eventually_all_know(e, "1 other side");
+    band.eventually_all_know(a, "during");
+    band.eventually_all_know(e, "other side");
 }
 
 #[test]
@@ -376,8 +381,8 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
     restored.announce("old");
     restored.sh("cp /home/band/record /backup");
     restored.announce("new");
-    first.eventually_knows(restored, "2 new");
-    second.eventually_knows(restored, "2 new");
+    first.eventually_knows(restored, "new");
+    second.eventually_knows(restored, "new");
 
     for host in [first, second] {
         host.cut(restored);
@@ -389,7 +394,7 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
         restored.kill();
         restored.boot();
         restored.eventually_sees(restored, "alive");
-        assert_eq!(restored.record_of(restored).as_deref(), Some("1 old"));
+        assert_eq!(restored.value_of(restored).as_deref(), Some("old"));
     }
 
     first.eventually_sees(restored, "silent");
@@ -398,7 +403,7 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
 
     for host in &band.hosts {
         host.eventually_sees(restored, "alive");
-        host.eventually_knows(restored, "2 new");
+        host.eventually_knows(restored, "new");
     }
 }
 
@@ -414,8 +419,8 @@ fn news_passes_through_a_host_that_can_reach_both_sides() {
     left.cut(right);
     right.cut(left);
     left.announce("over the wall");
-    right.eventually_knows(left, "1 over the wall");
-    middle.eventually_knows(left, "1 over the wall");
+    right.eventually_knows(left, "over the wall");
+    middle.eventually_knows(left, "over the wall");
     let rollcall = right.band(&["rollcall"]);
     assert!(
         !rollcall.status.success(),
@@ -439,7 +444,7 @@ fn a_bad_network_slows_news_but_does_not_stop_it() {
     }
 
     for host in &band.hosts {
-        band.eventually_all_know(host, &format!("2 {}", "x".repeat(1024)));
+        band.eventually_all_know(host, &"x".repeat(1024));
     }
 }
 
@@ -457,7 +462,7 @@ fn a_band_killed_all_at_once_recovers() {
     must(&[&["start"], &containers[..]].concat());
 
     for (n, host) in band.hosts.iter().enumerate() {
-        band.eventually_all_know(host, &format!("1 host {n}"));
+        band.eventually_all_know(host, &format!("host {n}"));
     }
 }
 
@@ -540,7 +545,7 @@ fn a_power_cut_loses_no_key_and_no_confirmed_record() {
     for n in 1..=8 {
         machine.boot();
         let announce = format!("band announce --home /disk/band value-{n}");
-        assert_eq!(machine.sh(&announce), n.to_string());
+        machine.sh(&announce);
         machine.cut_power();
         machine.assert_saved(&format!("value-{n}"));
     }
@@ -594,7 +599,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
 
     must(&["pause", &frozen.container]);
     author.announce("while you slept");
-    witness.eventually_knows(author, "1 while you slept");
+    witness.eventually_knows(author, "while you slept");
     witness.eventually_sees(frozen, "silent");
     // Outlast every timeout, so that open connections are gone too.
     thread::sleep(Duration::from_secs(8));
@@ -619,7 +624,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
 
     author.mend();
     witness.mend();
-    frozen.eventually_knows(author, "1 while you slept");
+    frozen.eventually_knows(author, "while you slept");
     witness.eventually_sees(frozen, "alive");
 }
 
@@ -628,7 +633,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
 fn an_impostor_at_a_members_address_is_refused_both_ways() {
     let mut band = Band::start(3);
     band.hosts[2].announce("genuine");
-    band.hosts[0].eventually_knows(&band.hosts[2], "1 genuine");
+    band.hosts[0].eventually_knows(&band.hosts[2], "genuine");
     band.hosts[2].kill();
     must(&[
         "network",
@@ -649,13 +654,13 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
     };
 
     first.announce("secret");
-    second.eventually_knows(first, "1 secret");
+    second.eventually_knows(first, "secret");
     // Every host tries every other within two rounds of gossip.
     thread::sleep(Duration::from_secs(8));
     assert_eq!(impostor.record_of(first).as_deref(), Some("-"));
 
     for host in [first, second] {
-        assert_eq!(host.record_of(genuine).as_deref(), Some("1 genuine"));
+        assert_eq!(host.value_of(genuine).as_deref(), Some("genuine"));
         assert_eq!(host.record_of(impostor), None);
     }
 }
@@ -679,7 +684,7 @@ fn a_band_survives_random_harm() {
 
     let band = Band::start(5);
     let mut down = BTreeSet::new();
-    let mut confirmed = vec![(0, String::new()); band.hosts.len()];
+    let mut confirmed = vec![(String::new(), String::new()); band.hosts.len()];
 
     for step in 0..steps {
         let n = rng.random_range(0..band.hosts.len());
@@ -694,9 +699,9 @@ fn a_band_survives_random_harm() {
                 let value = format!("step {step}");
 
                 // The daemon may still be starting, so this can fail.
-                if let Some(seq) = host.try_announce(&value) {
-                    assert!(seq > confirmed[n].0, "number {seq} was given out twice");
-                    confirmed[n] = (seq, value);
+                if let Some(time) = host.try_announce(&value) {
+                    assert!(time > confirmed[n].0, "{time} was given out twice");
+                    confirmed[n] = (time, value);
                 }
             }
             5 => {
@@ -727,16 +732,17 @@ fn a_band_survives_random_harm() {
         host.degrade("delay 0ms");
     }
 
-    for (author, (seq, value)) in band.hosts.iter().zip(&confirmed) {
+    for (author, (time, value)) in band.hosts.iter().zip(&confirmed) {
         let own = eventually("the author is up", || author.record_of(author));
 
-        if *seq > 0 {
-            assert_eq!(own, format!("{seq} {value}"));
+        if !time.is_empty() {
+            assert_eq!(own, format!("{time} {value}"));
         }
 
-        band.eventually_all_know(author, &own);
-
         for host in &band.hosts {
+            eventually("every host holds the same record", || {
+                (host.record_of(author)? == own).then_some(())
+            });
             host.eventually_sees(author, "alive");
         }
     }

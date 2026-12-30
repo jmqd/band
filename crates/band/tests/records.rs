@@ -21,17 +21,17 @@ fn an_announced_record_reaches_every_member_and_a_newer_one_replaces_it() {
     let _running = hosts.each_ref().map(|host| host.run(&members));
 
     assert_eq!(hosts[1].record_of(&hosts[0]), "-");
-    assert_eq!(hosts[0].announce("up"), 1);
+    hosts[0].announce("up");
 
     for host in &hosts {
-        host.eventually_knows(&hosts[0], "1 up");
+        host.eventually_knows(&hosts[0], "up");
     }
 
-    assert_eq!(hosts[0].announce("leaving"), 2);
-    assert_eq!(hosts[0].record_of(&hosts[0]), "2 leaving");
+    let time = hosts[0].announce("leaving");
 
     for host in &hosts {
-        host.eventually_knows(&hosts[0], "2 leaving");
+        host.eventually_knows(&hosts[0], "leaving");
+        assert_eq!(host.record_of(&hosts[0]), format!("{time} leaving"));
     }
 }
 
@@ -43,11 +43,11 @@ fn a_record_outlives_its_author() {
     let _witness = witness.run(&members);
     let running = author.run(&members);
     author.announce("last words");
-    witness.eventually_knows(&author, "1 last words");
+    witness.eventually_knows(&author, "last words");
     drop(running);
 
     let _late = late.run(&members);
-    late.eventually_knows(&author, "1 last words");
+    late.eventually_knows(&author, "last words");
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
     let members = members(&dir, "members", &hosts.each_ref());
     let [author, witness] = &hosts;
     let _witness = witness.run(&members);
-    let mut last = 0;
+    let mut last = String::new();
 
     for life in 0..8u64 {
         let running = author.run(&members);
@@ -65,7 +65,7 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
         let mut confirmed = vec![(author.announce("alive"), "alive".to_owned())];
         let dead = AtomicBool::new(false);
         thread::scope(|scope| {
-            let announceer = scope.spawn(|| {
+            let announcer = scope.spawn(|| {
                 for n in 0.. {
                     if dead.load(Ordering::Relaxed) {
                         break;
@@ -75,34 +75,35 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
                     let output = author.ask("announce", &[&value]);
 
                     if output.status.success() {
-                        confirmed.push((stdout(&output).trim().parse().unwrap(), value));
+                        confirmed.push((stdout(&output).trim().to_owned(), value));
                     }
                 }
             });
             thread::sleep(Duration::from_millis(50 + 37 * life));
             drop(running);
             dead.store(true, Ordering::Relaxed);
-            announceer.join().unwrap();
+            announcer.join().unwrap();
         });
 
-        for (seq, _) in &confirmed {
-            assert!(*seq > last, "number {seq} was given out twice");
-            last = *seq;
+        for (time, _) in &confirmed {
+            assert!(*time > last, "{time} was given out twice");
+            last.clone_from(time);
         }
 
         let _running = author.run(&members);
         let own = author.record_of(author);
-        let (seq, value) = own.split_once(' ').expect("it has announced");
-        let seq: u64 = seq.parse().unwrap();
+        let (time, value) = own.split_once(' ').expect("it has announced");
         // One announcement may have reached the disk without being confirmed.
-        assert!(seq == last || seq == last + 1, "{seq} after {last}");
+        assert!(time >= last.as_str(), "{time} after {last}");
 
-        if seq == last {
+        if time == last {
             assert_eq!(value, confirmed.last().unwrap().1);
         }
 
-        last = seq;
-        witness.eventually_knows(author, &own);
+        last = time.to_owned();
+        eventually("the witness learns the same", || {
+            (witness.record_of(author) == own).then_some(())
+        });
     }
 }
 
@@ -117,14 +118,39 @@ fn a_host_restored_from_an_old_backup_still_agrees_with_the_band() {
     let backup = fs::read(hosts[0].home.join("record")).unwrap();
     hosts[0].announce("two");
     hosts[0].announce("three");
-    hosts[1].eventually_knows(&hosts[0], "3 three");
+    hosts[1].eventually_knows(&hosts[0], "three");
     drop(running);
 
     fs::write(hosts[0].home.join("record"), backup).unwrap();
     let _running = hosts[0].run(&members);
-    hosts[0].eventually_knows(&hosts[0], "3 three");
-    assert_eq!(hosts[0].announce("four"), 4);
-    hosts[1].eventually_knows(&hosts[0], "4 four");
+    hosts[0].eventually_knows(&hosts[0], "three");
+    hosts[0].announce("four");
+    hosts[1].eventually_knows(&hosts[0], "four");
+}
+
+#[test]
+fn a_host_that_forgot_its_record_can_announce_before_it_catches_up() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 2] = hosts(&dir);
+    let [restored, witness] = &hosts;
+    let both = members(&dir, "members", &[restored, witness]);
+    let alone = members(&dir, "alone", &[restored]);
+    let _witness = witness.run(&both);
+    let running = restored.run(&both);
+    restored.announce("one");
+    restored.announce("two");
+    witness.eventually_knows(restored, "two");
+    drop(running);
+
+    fs::remove_file(restored.home.join("record")).unwrap();
+    // Nobody can tell it what it has forgotten.
+    let running = restored.run(&alone);
+    assert_eq!(restored.record_of(restored), "-");
+    restored.announce("three");
+    drop(running);
+
+    let _running = restored.run(&both);
+    witness.eventually_knows(restored, "three");
 }
 
 #[test]
@@ -137,7 +163,7 @@ fn a_host_outside_the_band_neither_learns_nor_teaches() {
 
     stranger.announce("let me in");
     member.announce("first");
-    other.eventually_knows(&member, "1 first");
+    other.eventually_knows(&member, "first");
     // Every host has now tried every other at least once.
     thread::sleep(Duration::from_secs(4));
 
@@ -182,7 +208,7 @@ fn a_second_daemon_cannot_share_a_home() {
     let members = members(&dir, "members", &[&host]);
     let _running = host.run(&members);
     host.fails_to_run(&members, "another band process");
-    assert_eq!(host.announce("still here"), 1);
+    host.announce("still here");
 }
 
 #[test]
@@ -193,10 +219,10 @@ fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
     let _running = host.run(&members);
 
     host.announce("two\nlines");
-    assert_eq!(host.record_of(&host), r"1 two\nlines");
+    assert_eq!(host.value_of(&host), r"two\nlines");
 
     let longest = "x".repeat(1024);
-    assert_eq!(host.announce(&longest), 2);
+    host.announce(&longest);
 
     for excess in [1, 100_000] {
         let output = host.ask("announce", &[&"x".repeat(1024 + excess)]);
@@ -205,7 +231,7 @@ fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
         assert!(stderr(&output).contains(&expected), "{output:?}");
     }
 
-    assert_eq!(host.record_of(&host), format!("2 {longest}"));
+    assert_eq!(host.value_of(&host), longest);
 }
 
 #[test]
@@ -239,7 +265,7 @@ fn a_stalled_disk_holds_up_nothing_but_announcing() {
         "shown before it was saved"
     );
     hosts[1].announce("news");
-    hosts[0].eventually_knows(&hosts[1], "1 news");
+    hosts[0].eventually_knows(&hosts[1], "news");
     let rollcall = hosts[1].ask("rollcall", &[]);
     assert!(rollcall.status.success(), "{rollcall:?}");
     running.stops();
@@ -277,7 +303,7 @@ fn a_full_log_holds_up_nothing() {
     }
 
     hosts[1].announce("news");
-    hosts[0].eventually_knows(&hosts[1], "1 news");
+    hosts[0].eventually_knows(&hosts[1], "news");
     running.stops();
 }
 

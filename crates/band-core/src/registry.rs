@@ -217,9 +217,10 @@ impl Registry {
         std::mem::take(&mut self.news)
     }
 
-    /// The sequence number for the next value that `id` announces.
-    pub fn next_seq(&self, id: &HostId) -> u64 {
-        self.get(id).map_or(1, |held| held.version().seq() + 1)
+    /// The sequence number for the next value that `id` announces, at the time
+    /// `now` in milliseconds since 1970.
+    pub fn next_seq(&self, id: &HostId, now: u64) -> u64 {
+        Version::next_seq(self.get(id).map(Record::version), now)
     }
 
     /// Returns the value record held for `id`, or `None` if there is none yet
