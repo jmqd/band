@@ -13,10 +13,10 @@ use common::{Host, band, hosts, members, stderr, stdout};
 use tempfile::TempDir;
 
 #[test]
-fn init_prints_the_same_ids_every_time() {
+fn keygen_prints_the_same_ids_every_time() {
     let dir = TempDir::new().unwrap();
     let [host]: [Host; 1] = hosts(&dir);
-    let again = host.ask("init", &[]);
+    let again = host.ask("keygen", &[]);
     assert!(host.line.starts_with(stdout(&again).trim()), "{again:?}");
 }
 
@@ -30,9 +30,9 @@ fn keys_from_the_first_version_still_name_the_same_host() {
         fs::write(dir.path().join(name), [7; 32]).unwrap();
     }
 
-    let init = band().args(["init", "--home"]).arg(dir.path()).output();
+    let keygen = band().args(["keygen", "--home"]).arg(dir.path()).output();
     assert_eq!(
-        stdout(&init.unwrap()),
+        stdout(&keygen.unwrap()),
         "22f82df09f1c26792f2da878c71a859147393f355020d6c8ae280209725c066a \
          ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\n"
     );
@@ -46,7 +46,7 @@ fn a_reader_that_leaves_early_gets_no_panic() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = host
-        .command("records", &[])
+        .command("members", &[])
         .stdout(writer)
         .output()
         .unwrap();
@@ -55,7 +55,7 @@ fn a_reader_that_leaves_early_gets_no_panic() {
 
 /// systemd keeps the homes of its dynamic users under such a directory.
 #[test]
-fn init_works_under_a_directory_that_it_may_not_read() {
+fn keygen_works_under_a_directory_that_it_may_not_read() {
     let dir = TempDir::new().unwrap();
     let parent = dir.path().join("private");
     let home = parent.join("band");
@@ -67,7 +67,7 @@ fn init_works_under_a_directory_that_it_may_not_read() {
 }
 
 #[test]
-fn init_finishes_what_a_crash_left_half_done() {
+fn keygen_finishes_what_a_crash_left_half_done() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     fs::create_dir(&home).unwrap();
@@ -75,20 +75,20 @@ fn init_finishes_what_a_crash_left_half_done() {
     let init = || band().args(["init", "--home"]).arg(&home).output().unwrap();
     let first = init();
     assert!(first.status.success(), "{first:?}");
-    assert_eq!(stdout(&init()), stdout(&first));
+    assert_eq!(stdout(&keygen()), stdout(&first));
 }
 
 #[test]
-fn a_daemon_without_keys_says_to_run_init() {
+fn a_daemon_without_keys_says_to_run_keygen() {
     let dir = TempDir::new().unwrap();
     let [host]: [Host; 1] = hosts(&dir);
     let members = members(&dir, "members", &[&host]);
     let output = band()
-        .args(["run", "--home", "nowhere", "--members"])
+        .args(["daemon", "--home", "nowhere", "--members"])
         .arg(members)
         .output()
         .unwrap();
-    assert!(stderr(&output).contains("band init"), "{output:?}");
+    assert!(stderr(&output).contains("band keygen"), "{output:?}");
 }
 
 #[test]

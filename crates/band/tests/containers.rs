@@ -24,7 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// Waits for the members file, so that a container can start before the IDs of
 /// the others are known. After a restart the file is already there.
 const BOOT: &str = "until [ -f /members ]; do sleep 0.05; done
-exec band run --home /home/band --members /members --sync-every 1";
+exec band daemon --home /home/band --members /members --sync-every 1";
 
 fn docker(args: &[&str]) -> Output {
     Command::new("docker")
@@ -66,8 +66,8 @@ impl Host {
             "-c",
             BOOT,
         ]);
-        let ids = must(&["exec", &container, "band", "init", "--home", "/home/band"]);
-        let (id, endpoint) = ids.split_once(' ').expect("init prints two IDs");
+        let ids = must(&["exec", &container, "band", "keygen", "--home", "/home/band"]);
+        let (id, endpoint) = ids.split_once(' ').expect("keygen prints two IDs");
 
         Self {
             address: address.to_owned(),
@@ -114,8 +114,8 @@ impl Host {
     }
 
     /// Returns the sequence number if the daemon confirmed the record.
-    fn try_publish(&self, value: &str) -> Option<u64> {
-        let output = self.band(&["publish", value]);
+    fn try_announce(&self, value: &str) -> Option<u64> {
+        let output = self.band(&["announce", value]);
         let seq = String::from_utf8(output.stdout).expect("output is text");
 
         output
@@ -124,15 +124,15 @@ impl Host {
             .then(|| seq.trim().parse().expect("a sequence number"))
     }
 
-    fn publish(&self, value: &str) -> u64 {
-        eventually("a publish succeeds", || self.try_publish(value))
+    fn announce(&self, value: &str) -> u64 {
+        eventually("an announcement succeeds", || self.try_announce(value))
     }
 
     /// What this host makes of `about`: whether it is up, and then
     /// `<sequence> <value>`, or `-` if it has no record. `None` if the daemon
     /// does not answer or `about` is not in its band.
     fn view_of(&self, about: &Host) -> Option<(String, String)> {
-        let output = self.band(&["records"]);
+        let output = self.band(&["members"]);
         let text = String::from_utf8(output.stdout).expect("output is text");
         let mut lines = text.lines().filter_map(|line| line.split_once(' '));
         let (_, view) = lines.find(|(id, _)| *id == about.id)?;
@@ -286,12 +286,12 @@ fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
         unreachable!("five hosts were started")
     };
 
-    a.publish("before");
+    a.announce("before");
     band.eventually_all_know(a, "1 before");
 
     band.split(&[0, 1]);
-    a.publish("during");
-    e.publish("other side");
+    a.announce("during");
+    e.announce("other side");
     b.eventually_knows(a, "2 during");
 
     for host in [c, d] {
@@ -363,19 +363,19 @@ fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_has_left() {
 }
 
 /// Each start opens a new session. That must not make a value from an old
-/// backup look newer than what the host published since.
+/// backup look newer than what the host announced since.
 #[test]
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
-fn a_host_restored_from_a_backup_returns_without_undoing_what_it_published() {
+fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
     let band = Band::start(3);
 
     let [restored, first, second] = band.hosts.as_slice() else {
         unreachable!("three hosts were started")
     };
 
-    restored.publish("old");
+    restored.announce("old");
     restored.sh("cp /home/band/record /backup");
-    restored.publish("new");
+    restored.announce("new");
     first.eventually_knows(restored, "2 new");
     second.eventually_knows(restored, "2 new");
 
@@ -413,13 +413,13 @@ fn news_passes_through_a_host_that_can_reach_both_sides() {
 
     left.cut(right);
     right.cut(left);
-    left.publish("over the wall");
+    left.announce("over the wall");
     right.eventually_knows(left, "1 over the wall");
     middle.eventually_knows(left, "1 over the wall");
-    let ping = right.band(&["ping"]);
+    let rollcall = right.band(&["rollcall"]);
     assert!(
-        !ping.status.success(),
-        "left and right are cut off: {ping:?}"
+        !rollcall.status.success(),
+        "left and right are cut off: {rollcall:?}"
     );
 }
 
@@ -433,9 +433,9 @@ fn a_bad_network_slows_news_but_does_not_stop_it() {
     }
 
     for (n, host) in band.hosts.iter().enumerate() {
-        host.publish(&format!("host {n}"));
+        host.announce(&format!("host {n}"));
         // The largest value takes the most packets.
-        host.publish(&"x".repeat(1024));
+        host.announce(&"x".repeat(1024));
     }
 
     for host in &band.hosts {
@@ -449,7 +449,7 @@ fn a_band_killed_all_at_once_recovers() {
     let band = Band::start(4);
 
     for (n, host) in band.hosts.iter().enumerate() {
-        host.publish(&format!("host {n}"));
+        host.announce(&format!("host {n}"));
     }
 
     let containers: Vec<_> = band.hosts.iter().map(|host| &*host.container).collect();
@@ -499,16 +499,16 @@ impl Machine {
     }
 
     /// Returns the host's IDs, and lets a daemon run under them.
-    fn init(&self) -> String {
-        let ids = self.sh("band init --home /disk/band");
+    fn keygen(&self) -> String {
+        let ids = self.sh("band keygen --home /disk/band");
         self.sh(&format!("echo '{ids} 127.0.0.1:7100' > /members"));
         ids
     }
 
     fn boot(&self) {
-        let run = "exec band run --home /disk/band --members /members --sync-every 1";
+        let run = "exec band daemon --home /disk/band --members /members --sync-every 1";
         must(&["exec", "--detach", &self.0, "sh", "-c", run]);
-        self.eventually("band records --home /disk/band");
+        self.eventually("band members --home /disk/band");
     }
 
     fn eventually(&self, script: &str) {
@@ -533,14 +533,14 @@ impl Drop for Machine {
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_power_cut_loses_no_key_and_no_confirmed_record() {
     let machine = Machine::start();
-    let ids = machine.init();
+    let ids = machine.keygen();
     machine.cut_power();
-    assert_eq!(machine.init(), ids);
+    assert_eq!(machine.keygen(), ids);
 
     for n in 1..=8 {
         machine.boot();
-        let publish = format!("band publish --home /disk/band value-{n}");
-        assert_eq!(machine.sh(&publish), n.to_string());
+        let announce = format!("band announce --home /disk/band value-{n}");
+        assert_eq!(machine.sh(&announce), n.to_string());
         machine.cut_power();
         machine.assert_saved(&format!("value-{n}"));
     }
@@ -558,18 +558,18 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
             "cd /disk/band; cp {from} {file}.new; sync {file}.new; mv {file}.new {file}"
         ));
     };
-    machine.sh("band init --home /spare; mkdir -m 700 /disk/band; sync /disk");
+    machine.sh("band keygen --home /spare; mkdir -m 700 /disk/band; sync /disk");
     put("ml-dsa-87.key", "/spare/ml-dsa-87.key");
     put("ed25519.key", "/spare/ed25519.key");
-    let ids = machine.init();
+    let ids = machine.keygen();
     machine.cut_power();
-    assert_eq!(machine.init(), ids);
+    assert_eq!(machine.keygen(), ids);
 
     machine.boot();
 
     for value in ["older", "newer"] {
         machine.sh(&format!(
-            "band publish --home /disk/band {value}; cp /disk/band/record /{value}"
+            "band announce --home /disk/band {value}; cp /disk/band/record /{value}"
         ));
     }
 
@@ -578,7 +578,7 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
     machine.sh("sync /disk/band");
     put("record", "/newer");
     machine.boot();
-    machine.sh("band records --home /disk/band | grep --quiet newer");
+    machine.sh("band members --home /disk/band | grep --quiet newer");
     machine.cut_power();
     machine.assert_saved("newer");
 }
@@ -593,7 +593,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
     };
 
     must(&["pause", &frozen.container]);
-    author.publish("while you slept");
+    author.announce("while you slept");
     witness.eventually_knows(author, "1 while you slept");
     witness.eventually_sees(frozen, "silent");
     // Outlast every timeout, so that open connections are gone too.
@@ -627,7 +627,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn an_impostor_at_a_members_address_is_refused_both_ways() {
     let mut band = Band::start(3);
-    band.hosts[2].publish("genuine");
+    band.hosts[2].announce("genuine");
     band.hosts[0].eventually_knows(&band.hosts[2], "1 genuine");
     band.hosts[2].kill();
     must(&[
@@ -641,14 +641,14 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
     let address = band.hosts[2].address.clone();
     let impostor = Host::start(&band.network, &address);
     impostor.join(band.hosts[..2].iter().chain([&impostor]));
-    impostor.publish("trust me");
+    impostor.announce("trust me");
     band.hosts.push(impostor);
 
     let [first, second, genuine, impostor] = band.hosts.as_slice() else {
         unreachable!("four hosts were started")
     };
 
-    first.publish("secret");
+    first.announce("secret");
     second.eventually_knows(first, "1 secret");
     // Every host tries every other within two rounds of gossip.
     thread::sleep(Duration::from_secs(8));
@@ -694,7 +694,7 @@ fn a_band_survives_random_harm() {
                 let value = format!("step {step}");
 
                 // The daemon may still be starting, so this can fail.
-                if let Some(seq) = host.try_publish(&value) {
+                if let Some(seq) = host.try_announce(&value) {
                     assert!(seq > confirmed[n].0, "number {seq} was given out twice");
                     confirmed[n] = (seq, value);
                 }

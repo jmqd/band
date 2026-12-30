@@ -73,8 +73,8 @@ const MAX_HANDSHAKES: usize = 200;
 const NOT_A_MEMBER: u32 = 1;
 
 struct Daemon {
-    /// Held for the whole of each publish, so that every record gets its own
-    /// number. It has its own lock so that a slow disk delays nothing else.
+    /// Held for the whole of each announcement, so that every record gets its
+    /// own number. It has its own lock so that a slow disk delays nothing else.
     home: Mutex<LockedHome>,
     working_key: WorkingKey,
     endpoint: Endpoint,
@@ -206,10 +206,10 @@ impl Daemon {
 
     /// Signs `value` as this host's newest record and returns its sequence
     /// number. Other hosts learn of it by gossip.
-    fn publish(&self, value: &[u8]) -> Result<u64> {
-        // Waiting would pile publishes up behind a disk that never answers.
+    fn announce(&self, value: &[u8]) -> Result<u64> {
+        // Waiting would pile announcements up behind a disk that never answers.
         let Ok(home) = self.home.try_lock() else {
-            bail!("an earlier publish is still being saved");
+            bail!("an earlier announcement is still being saved");
         };
 
         let seq = lock(&self.registry).next_seq(&self.id());
@@ -219,7 +219,7 @@ impl Daemon {
         home.save(&record)?;
         ensure!(
             lock(&self.registry).merge(record),
-            "the band had a later record of this host than its own disk; publish again"
+            "the band had a later record of this host than its own disk; announce again"
         );
 
         Ok(seq)
@@ -568,17 +568,16 @@ impl Daemon {
         read.read_to_end(&mut input).await?;
 
         let answer = match name.trim_end() {
-            "ping" => self.ping_all(&mut write).await,
-            "publish" => {
+            "rollcall" => self.call_roll(&mut write).await,
+            "announce" => {
                 let daemon = self.clone();
 
-                tokio::task::spawn_blocking(move || daemon.publish(&input))
+                tokio::task::spawn_blocking(move || daemon.announce(&input))
                     .await?
                     .map(|seq| seq.to_string())
             }
-            "records" => {
-                let records = self.records();
-                write.write_all(records.as_bytes()).await?;
+            "members" => {
+                write.write_all(self.list_members().as_bytes()).await?;
                 Ok(String::new())
             }
             other => Err(anyhow!("this daemon does not know the command {other:?}")),
@@ -593,7 +592,7 @@ impl Daemon {
 
     /// One line for each member. Values are escaped, so that no host can forge
     /// another's line.
-    fn records(&self) -> String {
+    fn list_members(&self) -> String {
         let registry = lock(&self.registry);
 
         registry
@@ -613,8 +612,8 @@ impl Daemon {
             .collect()
     }
 
-    /// Writes one line for each member, and fails unless all answer.
-    async fn ping_all(
+    /// Pings every member and writes a line for each. Fails unless all answer.
+    async fn call_roll(
         self: &Arc<Self>,
         write: &mut (impl AsyncWriteExt + Unpin),
     ) -> Result<String> {

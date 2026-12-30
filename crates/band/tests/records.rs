@@ -14,20 +14,20 @@ use common::{Host, Running, eventually, hosts, members, stderr, stdout};
 use tempfile::TempDir;
 
 #[test]
-fn a_published_record_reaches_every_member_and_a_newer_one_replaces_it() {
+fn an_announced_record_reaches_every_member_and_a_newer_one_replaces_it() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 3] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
     let _running = hosts.each_ref().map(|host| host.run(&members));
 
     assert_eq!(hosts[1].record_of(&hosts[0]), "-");
-    assert_eq!(hosts[0].publish("up"), 1);
+    assert_eq!(hosts[0].announce("up"), 1);
 
     for host in &hosts {
         host.eventually_knows(&hosts[0], "1 up");
     }
 
-    assert_eq!(hosts[0].publish("leaving"), 2);
+    assert_eq!(hosts[0].announce("leaving"), 2);
     assert_eq!(hosts[0].record_of(&hosts[0]), "2 leaving");
 
     for host in &hosts {
@@ -42,7 +42,7 @@ fn a_record_outlives_its_author() {
     let members = members(&dir, "members", &[&author, &witness, &late]);
     let _witness = witness.run(&members);
     let running = author.run(&members);
-    author.publish("last words");
+    author.announce("last words");
     witness.eventually_knows(&author, "1 last words");
     drop(running);
 
@@ -51,7 +51,7 @@ fn a_record_outlives_its_author() {
 }
 
 #[test]
-fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
+fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
@@ -61,18 +61,18 @@ fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
 
     for life in 0..8u64 {
         let running = author.run(&members);
-        // At least one publish succeeds, and then death strikes at any time.
-        let mut confirmed = vec![(author.publish("alive"), "alive".to_owned())];
+        // At least one announcement succeeds, and death may strike at any time.
+        let mut confirmed = vec![(author.announce("alive"), "alive".to_owned())];
         let dead = AtomicBool::new(false);
         thread::scope(|scope| {
-            let publisher = scope.spawn(|| {
+            let announceer = scope.spawn(|| {
                 for n in 0.. {
                     if dead.load(Ordering::Relaxed) {
                         break;
                     }
 
                     let value = format!("life-{life}-value-{n}");
-                    let output = author.ask("publish", &[&value]);
+                    let output = author.ask("announce", &[&value]);
 
                     if output.status.success() {
                         confirmed.push((stdout(&output).trim().parse().unwrap(), value));
@@ -82,7 +82,7 @@ fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
             thread::sleep(Duration::from_millis(50 + 37 * life));
             drop(running);
             dead.store(true, Ordering::Relaxed);
-            publisher.join().unwrap();
+            announceer.join().unwrap();
         });
 
         for (seq, _) in &confirmed {
@@ -92,9 +92,9 @@ fn a_host_killed_while_publishing_keeps_every_record_it_confirmed() {
 
         let _running = author.run(&members);
         let own = author.record_of(author);
-        let (seq, value) = own.split_once(' ').expect("it has published");
+        let (seq, value) = own.split_once(' ').expect("it has announced");
         let seq: u64 = seq.parse().unwrap();
-        // One publish may have reached the disk without being confirmed.
+        // One announcement may have reached the disk without being confirmed.
         assert!(seq == last || seq == last + 1, "{seq} after {last}");
 
         if seq == last {
@@ -113,17 +113,17 @@ fn a_host_restored_from_an_old_backup_still_agrees_with_the_band() {
     let members = members(&dir, "members", &hosts.each_ref());
     let _witness = hosts[1].run(&members);
     let running = hosts[0].run(&members);
-    hosts[0].publish("one");
+    hosts[0].announce("one");
     let backup = fs::read(hosts[0].home.join("record")).unwrap();
-    hosts[0].publish("two");
-    hosts[0].publish("three");
+    hosts[0].announce("two");
+    hosts[0].announce("three");
     hosts[1].eventually_knows(&hosts[0], "3 three");
     drop(running);
 
     fs::write(hosts[0].home.join("record"), backup).unwrap();
     let _running = hosts[0].run(&members);
     hosts[0].eventually_knows(&hosts[0], "3 three");
-    assert_eq!(hosts[0].publish("four"), 4);
+    assert_eq!(hosts[0].announce("four"), 4);
     hosts[1].eventually_knows(&hosts[0], "4 four");
 }
 
@@ -135,14 +135,14 @@ fn a_host_outside_the_band_neither_learns_nor_teaches() {
     let forged = members(&dir, "forged", &[&member, &other, &stranger]);
     let _running = [member.run(&real), other.run(&real), stranger.run(&forged)];
 
-    stranger.publish("let me in");
-    member.publish("first");
+    stranger.announce("let me in");
+    member.announce("first");
     other.eventually_knows(&member, "1 first");
     // Every host has now tried every other at least once.
     thread::sleep(Duration::from_secs(4));
 
     assert_eq!(stranger.record_of(&member), "-");
-    let known = member.ask("records", &[]);
+    let known = member.ask("members", &[]);
     assert!(!stdout(&known).contains(stranger.id()));
 }
 
@@ -154,7 +154,7 @@ fn a_daemon_refuses_a_record_that_it_cannot_trust_or_read() {
 
     for host in &hosts {
         let running = host.run(&members);
-        host.publish("up");
+        host.announce("up");
         drop(running);
     }
 
@@ -182,7 +182,7 @@ fn a_second_daemon_cannot_share_a_home() {
     let members = members(&dir, "members", &[&host]);
     let _running = host.run(&members);
     host.fails_to_run(&members, "another band process");
-    assert_eq!(host.publish("still here"), 1);
+    assert_eq!(host.announce("still here"), 1);
 }
 
 #[test]
@@ -192,14 +192,14 @@ fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
     let members = members(&dir, "members", &[&host]);
     let _running = host.run(&members);
 
-    host.publish("two\nlines");
+    host.announce("two\nlines");
     assert_eq!(host.record_of(&host), r"1 two\nlines");
 
     let longest = "x".repeat(1024);
-    assert_eq!(host.publish(&longest), 2);
+    assert_eq!(host.announce(&longest), 2);
 
     for excess in [1, 100_000] {
-        let output = host.ask("publish", &[&"x".repeat(1024 + excess)]);
+        let output = host.ask("announce", &[&"x".repeat(1024 + excess)]);
         assert!(!output.status.success());
         let expected = format!("this one is {}", 1024 + excess);
         assert!(stderr(&output).contains(&expected), "{output:?}");
@@ -209,7 +209,7 @@ fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
 }
 
 #[test]
-fn a_stalled_disk_holds_up_nothing_but_publishing() {
+fn a_stalled_disk_holds_up_nothing_but_announcing() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
@@ -222,14 +222,14 @@ fn a_stalled_disk_holds_up_nothing_but_publishing() {
     let made = Command::new("mkfifo").arg(&draft).status().unwrap();
     assert!(made.success());
     // One of these waits for the disk, and the other is turned away.
-    let mut publishes = ["never", "nor I"].map(|value| {
-        let mut publish = hosts[0].command("publish", &[value]);
-        publish.stderr(Stdio::null()).spawn().unwrap()
+    let mut announcements = ["never", "nor I"].map(|value| {
+        let mut announcement = hosts[0].command("announce", &[value]);
+        announcement.stderr(Stdio::null()).spawn().unwrap()
     });
-    let refused = eventually("one publish is turned away", || {
-        publishes
+    let refused = eventually("one announcement is turned away", || {
+        announcements
             .iter_mut()
-            .find_map(|publish| publish.try_wait().unwrap())
+            .find_map(|announcement| announcement.try_wait().unwrap())
     });
     assert!(!refused.success());
 
@@ -238,14 +238,14 @@ fn a_stalled_disk_holds_up_nothing_but_publishing() {
         "-",
         "shown before it was saved"
     );
-    hosts[1].publish("news");
+    hosts[1].announce("news");
     hosts[0].eventually_knows(&hosts[1], "1 news");
-    let ping = hosts[1].ask("ping", &[]);
-    assert!(ping.status.success(), "{ping:?}");
+    let rollcall = hosts[1].ask("rollcall", &[]);
+    assert!(rollcall.status.success(), "{rollcall:?}");
     running.stops();
 
-    for mut publish in publishes {
-        publish.wait().unwrap();
+    for mut announcement in announcements {
+        announcement.wait().unwrap();
     }
 }
 
@@ -276,7 +276,7 @@ fn a_full_log_holds_up_nothing() {
         socket.read_to_end(&mut vec![]).unwrap();
     }
 
-    hosts[1].publish("news");
+    hosts[1].announce("news");
     hosts[0].eventually_knows(&hosts[1], "1 news");
     running.stops();
 }

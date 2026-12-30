@@ -1,4 +1,4 @@
-//! A statement that a host signs about itself: either a value it publishes, or
+//! A statement that a host signs about itself: either a value it announces, or
 //! the start of a session.
 //!
 //! An encoded record is its fields end to end, and the signature covers every
@@ -29,7 +29,7 @@ use crate::liveness::Opening;
 /// What a record says. Each kind has its own sequence numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A value that the host publishes.
+    /// A value that the host announces.
     Value,
     /// The anchor of a hash chain, whose links show that the host is up, and
     /// how often it means to reveal one.

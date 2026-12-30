@@ -289,11 +289,11 @@
 <p>Each step is useful by itself, and the next one builds on it. The register and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean.</p>
 
 <ol>
-  <li><strong>Ping:</strong> a host dials every member by key and gets a pong from each, and only listed members are answered. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
+  <li><strong>Roll call:</strong> a host dials every member by key, and every listed member answers. Strangers get no answer. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
   <li><strong>Signed record:</strong> a host can write and verify a statement about itself, signed with ML-DSA-87. There is no identity key yet, so for now a host’s ID is the hash of its working key.</li>
   <li><strong>Admission:</strong> the root certifies members, and only a member’s records count. Until then the members file decides.</li>
   <li><strong>Sync:</strong> every 30 seconds, each host syncs with another, and with each of them in turn. The two compare the versions they hold for each author, and each sends what the other lacks. News does not wait: a host that learns some syncs with 4 random hosts at once. Only a host’s own record goes to its disk; it relearns the rest. Each sync lists the whole band, so for now a band has at most 1,000 hosts.</li>
-  <li><strong>Liveness:</strong> a host that starts signs a session, apart from its published record, and then shows a heartbeat at each interval. A host that is quiet for 6 intervals, its own or the observer’s, whichever are longer, is dialed, and is silent if it does not answer. One that stops on purpose reveals the chain’s secret, which says that it has left. Steps 1 to 5 yield the live member view.</li>
+  <li><strong>Liveness:</strong> a host that starts signs a session, apart from the record it announces, and then shows a heartbeat at each interval. A host that is quiet for 6 intervals, its own or the observer’s, whichever are longer, is dialed, and is silent if it does not answer. One that stops on purpose reveals the chain’s secret, which says that it has left. Steps 1 to 5 yield the live member view.</li>
   <li><strong>Watch:</strong> other programs on the host can follow changes through a local socket API.</li>
   <li><strong>Rank and soft claims:</strong> hosts can run about N copies of a service without a quorum.</li>
   <li><strong>The register:</strong> first with a single voter behind a trait, then replicated.</li>

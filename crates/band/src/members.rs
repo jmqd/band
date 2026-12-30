@@ -47,7 +47,7 @@ impl Members {
         let fields: Vec<_> = line.split_whitespace().collect();
 
         let &[id, endpoint_id, address] = fields.as_slice() else {
-            bail!("expected `<host ID> <endpoint ID> <IP:port>`; `band init` prints both IDs");
+            bail!("expected `<host ID> <endpoint ID> <IP:port>`; `band keygen` prints both IDs");
         };
 
         let member = Member {

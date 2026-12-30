@@ -127,8 +127,8 @@ proptest! {
         for host in &band.hosts {
             prop_assert_eq!(versions(&host.registry), newest.clone());
         }
-        // Only a rollback can lose a record that was published.
-        for (id, version) in greatest(&band.published) {
+        // Only a rollback can lose a record that was announced.
+        for (id, version) in greatest(&band.announced) {
             prop_assert!(newest.get(&id) == Some(&version) || band.rolled_back.contains(&id));
         }
     }
@@ -145,7 +145,7 @@ fn a_record_from_outside_the_band_changes_nothing() {
 
 #[derive(Clone, Debug)]
 enum Step {
-    Publish {
+    Announce {
         host: usize,
     },
     /// `from` answers a digest of `to`, but only the records that `arrives`
@@ -155,7 +155,7 @@ enum Step {
         to: usize,
         arrives: [bool; HOSTS],
     },
-    /// A copy of any record ever published turns up, however old.
+    /// A copy of any record ever announced turns up, however old.
     Replay {
         which: prop::sample::Index,
         to: usize,
@@ -174,7 +174,7 @@ fn step() -> impl Strategy<Value = Step> {
     let host = || 0..HOSTS;
 
     prop_oneof![
-        3 => host().prop_map(|host| Step::Publish { host }),
+        3 => host().prop_map(|host| Step::Announce { host }),
         6 => (host(), host(), any::<[bool; HOSTS]>())
             .prop_map(|(from, to, arrives)| Step::Send { from, to, arrives }),
         2 => (any::<prop::sample::Index>(), host())
@@ -191,7 +191,7 @@ struct Host {
 
 struct Band {
     hosts: [Host; HOSTS],
-    published: Vec<Record>,
+    announced: Vec<Record>,
     rolled_back: BTreeSet<HostId>,
 }
 
@@ -202,22 +202,22 @@ impl Band {
                 registry: empty(),
                 disk: None,
             }),
-            published: vec![],
+            announced: vec![],
             rolled_back: BTreeSet::new(),
         }
     }
 
     fn take(&mut self, step: Step) {
         match step {
-            Step::Publish { host } => {
+            Step::Announce { host } => {
                 let key = &KEYS[host];
                 let host = &mut self.hosts[host];
                 // The value is unique, so a reused number is a real conflict.
-                let value = self.published.len().to_string();
+                let value = self.announced.len().to_string();
                 let record = sign(key, host.registry.next_seq(&key.id()), &value);
                 host.disk = Some(record.clone());
                 host.registry.merge(record.clone());
-                self.published.push(record);
+                self.announced.push(record);
             }
             Step::Send { from, to, arrives } => {
                 let digest = self.hosts[to].registry.digest();
@@ -230,10 +230,10 @@ impl Band {
                 }
             }
             Step::Replay { which, to } => {
-                if !self.published.is_empty() {
+                if !self.announced.is_empty() {
                     self.hosts[to]
                         .registry
-                        .merge(which.get(&self.published).clone());
+                        .merge(which.get(&self.announced).clone());
                 }
             }
             Step::Crash { host } => self.hosts[host].registry = holding(&self.hosts[host].disk),
@@ -247,14 +247,14 @@ impl Band {
         }
     }
 
-    /// No host holds anything that its author did not publish.
+    /// No host holds anything that its author did not announce.
     fn check(&self) -> Result<(), TestCaseError> {
         for host in &self.hosts {
             for (id, record) in host.registry.iter() {
                 let Some(record) = record else { continue };
                 prop_assert_eq!(record.author(), *id);
                 prop_assert!(
-                    self.published
+                    self.announced
                         .iter()
                         .any(|p| p.as_bytes() == record.as_bytes())
                 );

@@ -21,7 +21,7 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
     let _running = Running::start(daemon.stderr(fs::File::create(&log).unwrap()));
 
     // The second host hangs up on everyone, with words that would end the
-    // answer to a ping if the daemon repeated them as they are.
+    // answer to a roll call if the daemon repeated them as they are.
     let liar = hosts[1].endpoint().await;
     tokio::spawn(async move {
         while let Some(incoming) = liar.accept().await {
@@ -31,16 +31,16 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
         }
     });
 
-    let ping = tokio::task::spawn_blocking(move || {
-        let ping = hosts[0].ask("ping", &[]);
-        assert!(line_about(&stdout(&ping), &hosts[1]).starts_with("lost "));
-        ping
+    let rollcall = tokio::task::spawn_blocking(move || {
+        let rollcall = hosts[0].ask("rollcall", &[]);
+        assert!(line_about(&stdout(&rollcall), &hosts[1]).starts_with("lost "));
+        rollcall
     });
-    let ping = ping.await.unwrap();
-    assert!(!ping.status.success(), "{ping:?}");
+    let rollcall = rollcall.await.unwrap();
+    assert!(!rollcall.status.success(), "{rollcall:?}");
     assert!(
-        stderr(&ping).contains("1 of 2 members answered"),
-        "{ping:?}"
+        stderr(&rollcall).contains("1 of 2 members answered"),
+        "{rollcall:?}"
     );
 
     let log = eventually("the daemon complains", || {
@@ -69,11 +69,11 @@ async fn a_flood_keeps_strangers_out_and_members_in() {
     let patience = Duration::from_secs(20);
     assert!(is_asked_for_proof(&forger, &packets[200..], flooded, patience).await);
 
-    let ping = caller.ask("ping", &[]);
-    let answer = stdout(&ping);
+    let rollcall = caller.ask("rollcall", &[]);
+    let answer = stdout(&rollcall);
     assert!(
         line_about(&answer, flooded).starts_with("pong "),
-        "{ping:?}"
+        "{rollcall:?}"
     );
 }
 

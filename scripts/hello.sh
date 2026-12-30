@@ -1,6 +1,6 @@
 #!/bin/sh
-# Starts a band of daemons on this machine, publishes a record on the last
-# host, stops that host, and shows that the others still know the record.
+# Starts a band of daemons on this machine, announces a value on the last
+# host, stops that host, and shows that the others still know the value.
 #
 # Builds band, then writes keys, logs and a members file to a new temporary
 # directory. The daemons listen only on 127.0.0.1 and stop when the script
@@ -63,10 +63,10 @@ stop_all() {
 	wait
 }
 
-init_hosts() {
+create_hosts() {
 	n=1
 	while [ "$n" -le "$HOSTS" ]; do
-		id=$(ensure "$BAND" init --home "$DIR/$n") || exit 1
+		id=$(ensure "$BAND" keygen --home "$DIR/$n") || exit 1
 		printf '%s 127.0.0.1:%s\n' "$id" "$((PORT + n - 1))" >>"$DIR/members"
 		n=$((n + 1))
 	done
@@ -75,7 +75,7 @@ init_hosts() {
 start_hosts() {
 	n=1
 	while [ "$n" -le "$HOSTS" ]; do
-		"$BAND" run --home "$DIR/$n" --members "$DIR/members" \
+		"$BAND" daemon --home "$DIR/$n" --members "$DIR/members" \
 			>"$DIR/$n.log" 2>&1 &
 		LAST=$!
 		PIDS="$PIDS $LAST"
@@ -97,7 +97,7 @@ wait_ready() {
 # Waits until the first host has heard from the last one.
 wait_known() {
 	tries=0
-	until "$BAND" records --home "$DIR/1" | grep -q ' 1 hello$'; do
+	until "$BAND" members --home "$DIR/1" | grep -q ' 1 hello$'; do
 		tries=$((tries + 1))
 		[ "$tries" -le 300 ] || err "the record did not arrive within 30 s"
 		sleep 0.1
@@ -117,25 +117,25 @@ main() {
 
 	trap stop_all EXIT
 	trap 'exit 130' INT TERM
-	init_hosts
+	create_hosts
 	start_hosts
 
-	say "pinging a band of $HOSTS"
-	ensure "$BAND" ping --home "$DIR/1"
+	say "calling the roll of a band of $HOSTS"
+	ensure "$BAND" rollcall --home "$DIR/1"
 
-	say "publishing 'hello' on host $HOSTS, and waiting for host 1 to learn it"
-	ensure "$BAND" publish --home "$DIR/$HOSTS" hello
+	say "announcing 'hello' on host $HOSTS, and waiting for host 1 to learn it"
+	ensure "$BAND" announce --home "$DIR/$HOSTS" hello
 	wait_known
 
-	say "stopping host $HOSTS, then pinging again"
+	say "stopping host $HOSTS, then calling the roll again"
 	ensure kill "$LAST"
 	wait "$LAST"
-	if "$BAND" ping --home "$DIR/1"; then
+	if "$BAND" rollcall --home "$DIR/1"; then
 		err "the stopped host still answered"
 	fi
 
 	say "what host 1 knows of each member now"
-	ensure "$BAND" records --home "$DIR/1"
+	ensure "$BAND" members --home "$DIR/1"
 	say "logs and keys are in $DIR"
 }
 

@@ -45,7 +45,7 @@ fn news_does_not_wait_for_the_regular_sync() {
         .map(|host| Some(Running::start(&mut host.daemon_every(NEVER, &members))));
 
     let [first, others @ ..] = &hosts;
-    first.publish("hear, hear");
+    first.announce("hear, hear");
     eventually_all_but_one("the value spreads", others, |host| {
         host.record_of(first) == "1 hear, hear"
     });
@@ -55,7 +55,7 @@ fn news_does_not_wait_for_the_regular_sync() {
     eventually_all_but_one("the farewell spreads", others, |host| {
         host.liveness_of(first) == "left"
     });
-    others[0].publish("missed it");
+    others[0].announce("missed it");
     eventually_all_but_one("the other value spreads", others, |host| {
         host.record_of(&others[0]) == "1 missed it"
     });
@@ -216,7 +216,7 @@ fn many_quiet_hosts_are_not_dialed_all_at_once() {
     let members = members(&dir, "members", &hosts.each_ref());
     let _observer = Running::start(&mut hosts[0].daemon_every("0.1", &members));
     let silent = || {
-        let output = hosts[0].ask("records", &[]);
+        let output = hosts[0].ask("members", &[]);
         common::stdout(&output).matches(" silent ").count()
     };
     let first = eventually("some are silent", || Some(silent()).filter(|n| *n > 0));
@@ -344,7 +344,7 @@ fn a_host_whose_session_is_not_the_latest_does_not_wait_to_open_another() {
     Running::start(&mut copy.daemon_every(NEVER, &other)).stops();
     // This makes it sync with the witness, which tells it of the other session,
     // unless they have synced since anyway.
-    host.publish("still here");
+    host.announce("still here");
     eventually("the host learns of the other session", || {
         let log = fs::read_to_string(&log).unwrap();
         log.contains("a later session of this host").then_some(())

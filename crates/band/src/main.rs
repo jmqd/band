@@ -30,9 +30,9 @@ enum Command {
     /// Create this host's keys if it has none, and print its host ID and
     /// endpoint ID. Add an address to make its line in the members file. The
     /// directory that will hold the home must exist.
-    Init(HomeArg),
-    /// Run the daemon.
-    Run {
+    Keygen(HomeArg),
+    /// Run the daemon in the foreground. The commands below need it.
+    Daemon {
         #[command(flatten)]
         home: HomeArg,
         /// File with one `<host ID> <endpoint ID> <IP:port>` line per member,
@@ -47,23 +47,23 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = parse_interval)]
         sync_every: Duration,
     },
-    /// Ask the local daemon to ping every member. Fails unless all answer.
-    Ping(HomeArg),
+    /// Call every member directly and print who answers. Fails unless all do.
+    Rollcall(HomeArg),
     /// Replace what this host says about itself, and print the new record's
     /// sequence number. The other members learn of it by gossip.
     ///
-    /// After restoring the home from a backup, wait until `band records` shows
+    /// After restoring the home from a backup, wait until `band members` shows
     /// this host's latest record. Until then the band may discard a new one.
-    Publish {
+    Announce {
         #[command(flatten)]
         home: HomeArg,
         value: String,
     },
-    /// Print what the local daemon knows of every member: its ID, then
+    /// List what the local daemon knows of every member: its ID, then
     /// `alive`, `silent`, `left` or `unknown`, then its record's sequence
     /// number and value, or `-` if none has arrived. Hosts judge for
     /// themselves who is alive, and can be wrong.
-    Records(HomeArg),
+    Members(HomeArg),
 }
 
 fn parse_interval(text: &str) -> Result<Duration> {
@@ -79,8 +79,8 @@ fn parse_interval(text: &str) -> Result<Duration> {
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run(Cli::parse().command));
-    // Do not wait for a publish that is stuck on a dead disk. Cutting it off
-    // is no worse than a crash, which saving a record survives.
+    // Do not wait for an announcement that is stuck on a dead disk. Cutting it
+    // off is no worse than a crash, which saving a record survives.
     runtime.shutdown_background();
     result
 }
@@ -89,8 +89,8 @@ async fn run(command: Command) -> Result<()> {
     let mut out = std::io::stdout();
 
     match command {
-        Command::Init(HomeArg { home }) => {
-            let keys = Home::new(home).init()?;
+        Command::Keygen(HomeArg { home }) => {
+            let keys = Home::new(home).keygen()?;
             writeln!(
                 out,
                 "{} {}",
@@ -98,7 +98,7 @@ async fn run(command: Command) -> Result<()> {
                 keys.endpoint_key.public()
             )?;
         }
-        Command::Run {
+        Command::Daemon {
             home,
             members,
             sync_every,
@@ -106,11 +106,13 @@ async fn run(command: Command) -> Result<()> {
             let members = Members::load(&members)?;
             daemon::run(Home::new(home.home), members, sync_every).await?;
         }
-        Command::Ping(home) => writeln!(out, "{}", ask(home, "ping", b"").await?)?,
-        Command::Publish { home, value } => {
-            writeln!(out, "{}", ask(home, "publish", value.as_bytes()).await?)?;
+        Command::Rollcall(home) => {
+            writeln!(out, "{}", ask(home, "rollcall", b"").await?)?;
         }
-        Command::Records(home) => drop(ask(home, "records", b"").await?),
+        Command::Announce { home, value } => {
+            writeln!(out, "{}", ask(home, "announce", value.as_bytes()).await?)?;
+        }
+        Command::Members(home) => drop(ask(home, "members", b"").await?),
     }
 
     Ok(())

@@ -5,12 +5,12 @@ A model of `crates/band-core/src/registry.rs` and of a band of hosts that
 gossip. `Registry.merge`, `digest` and `missingFrom` follow the Rust, except
 that every host here is a member. The first part holds for values and sessions
 alike: read `Host` as a host together with a kind of record. The band of hosts
-after it publishes values, and the last part is about signs of life.
+after it announces values, and the last part is about signs of life.
 
 The model assumes what the code gets from elsewhere:
 
 * Nobody can forge a signature. A host can therefore receive only records that
-  some host published, though it may receive them late, twice, out of order, or
+  some host announced, though it may receive them late, twice, out of order, or
   not at all.
 * Nobody can invert a hash. A host can therefore receive only heartbeats that
   the host they speak of has sent, if links do not collide either:
@@ -242,7 +242,7 @@ structure Band (Host Value : Type) where
   registry : Host → Registry Host Value
   /-- The one record that each host keeps on disk: its own latest. -/
   disk : Host → Option (Record Host Value)
-  published : List (Record Host Value)
+  announced : List (Record Host Value)
 
 def update {β : Type} (f : Host → β) (h : Host) (b : β) : Host → β :=
   fun x => if x = h then b else f x
@@ -262,13 +262,13 @@ def Band.fromDisk (b : Band Host Value) (h : Host) : Registry Host Value :=
   | some r => Registry.empty.merge hash r
 
 /-- Everything that can happen. A sync is a run of `receive` steps. The network
-chooses which published records arrive, where, when and how often. -/
+chooses which announced records arrive, where, when and how often. -/
 inductive Step : Band Host Value → Band Host Value → Prop
-  | publish (b h r) : r.author = h → r.seq = b.nextSeq h →
+  | announce (b h r) : r.author = h → r.seq = b.nextSeq h →
       Step b { registry := update b.registry h ((b.registry h).merge hash r)
                disk := update b.disk h (some r)
-               published := r :: b.published }
-  | receive (b h r) : r ∈ b.published →
+               announced := r :: b.announced }
+  | receive (b h r) : r ∈ b.announced →
       Step b { b with registry := update b.registry h ((b.registry h).merge hash r) }
   | crash (b h) :
       Step b { b with registry := update b.registry h (b.fromDisk hash h) }
@@ -280,17 +280,17 @@ inductive Reachable : Band Host Value → Prop
 /-- What holds in every band that can arise. -/
 structure Sound (b : Band Host Value) : Prop where
   filed : ∀ h, (b.registry h).Filed
-  /-- No host holds a record that its author did not publish. -/
-  genuine : ∀ h a r, b.registry h a = some r → r ∈ b.published
-  /-- A host's disk holds a record of its own, which it did publish. -/
-  own : ∀ h r, b.disk h = some r → r.author = h ∧ r ∈ b.published
-  /-- No record a host ever published is greater than the one on its disk. -/
-  latest : ∀ r, r ∈ b.published →
+  /-- No host holds a record that its author did not announce. -/
+  genuine : ∀ h a r, b.registry h a = some r → r ∈ b.announced
+  /-- A host's disk holds a record of its own, which it did announce. -/
+  own : ∀ h r, b.disk h = some r → r.author = h ∧ r ∈ b.announced
+  /-- No record a host ever announced is greater than the one on its disk. -/
+  latest : ∀ r, r ∈ b.announced →
     AtMost (some (r.version hash)) ((b.disk r.author).map (Record.version hash))
   /-- A running host always holds its own latest record. -/
   remembers : ∀ h, (b.disk h).map (Record.version hash) = (b.registry h).digest hash h
   /-- No host has given two records the same number. -/
-  unique : ∀ r q, r ∈ b.published → q ∈ b.published →
+  unique : ∀ r q, r ∈ b.announced → q ∈ b.announced →
     r.author = q.author → r.seq = q.seq → r = q
 
 omit [DecidableEq Host] in
@@ -300,17 +300,17 @@ theorem Sound.start : Sound hash (Band.start : Band Host Value) := by
 variable {hash}
 
 omit [DecidableEq Host] in
-/-- A record that an author has published is no greater than what the author
+/-- A record that an author has announced is no greater than what the author
 itself holds. -/
 theorem Sound.author_ahead {b : Band Host Value} (s : Sound hash b) {r : Record Host Value}
-    (h : r ∈ b.published) :
+    (h : r ∈ b.announced) :
     AtMost (some (r.version hash)) ((b.registry r.author).digest hash r.author) := by
   rw [← s.remembers]; exact s.latest r h
 
 omit [DecidableEq Host] in
 /-- The next number is greater than every number the host has used. -/
 theorem Sound.next_is_new {b : Band Host Value} (s : Sound hash b) {r : Record Host Value}
-    (h : r ∈ b.published) : r.seq < b.nextSeq r.author := by
+    (h : r ∈ b.announced) : r.seq < b.nextSeq r.author := by
   have ahead := s.author_ahead h
   unfold Band.nextSeq
   cases held : b.registry r.author r.author with
@@ -320,7 +320,7 @@ theorem Sound.next_is_new {b : Band Host Value} (s : Sound hash b) {r : Record H
     omega
 
 theorem Sound.receive {b : Band Host Value} (s : Sound hash b) (h : Host)
-    {r : Record Host Value} (known : r ∈ b.published) :
+    {r : Record Host Value} (known : r ∈ b.announced) :
     Sound hash { b with registry := update b.registry h ((b.registry h).merge hash r) } where
   filed x := by
     simp only [update]; split
@@ -347,11 +347,11 @@ theorem Sound.receive {b : Band Host Value} (s : Sound hash b) (h : Host)
     · exact s.remembers x
   unique := s.unique
 
-theorem Sound.publish {b : Band Host Value} (s : Sound hash b) {h : Host}
+theorem Sound.announce {b : Band Host Value} (s : Sound hash b) {h : Host}
     {r : Record Host Value} (own : r.author = h) (next : r.seq = b.nextSeq h) :
     Sound hash { registry := update b.registry h ((b.registry h).merge hash r)
                  disk := update b.disk h (some r)
-                 published := r :: b.published } := by
+                 announced := r :: b.announced } := by
   subst own
   have newer : Less ((b.registry r.author).digest hash r.author) (some (r.version hash)) := by
     unfold Band.nextSeq at next
@@ -444,7 +444,7 @@ theorem Sound.crash {b : Band Host Value} (s : Sound hash b) (h : Host) :
 theorem Sound.step {b c : Band Host Value} (s : Sound hash b) (t : Step hash b c) :
     Sound hash c := by
   cases t with
-  | publish h r own next => exact s.publish own next
+  | announce h r own next => exact s.announce own next
   | receive h r known => exact s.receive h known
   | crash h => exact s.crash h
 
@@ -494,7 +494,7 @@ theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
         rwa [this] at grows
   exact (half fx fy sy).antisymm (half fy fx sx)
 
-/-- A band where nobody publishes and nobody crashes. `knows h a` says that
+/-- A band where nobody announces anything or crashes. `knows h a` says that
 news of `a` has had a way to reach `h`: a chain of complete syncs that starts
 at `a`. Everything else the network does along the way is allowed.
 
@@ -503,7 +503,7 @@ answered it as `x` was in `e`, at any earlier time. -/
 inductive Quiet (hash : Value → Nat) (members : List Host) (b : Band Host Value) :
     Band Host Value → (Host → Host → Prop) → Prop
   | start : Quiet hash members b b (fun h a => h = a)
-  | receive {c knows} (h r) : Quiet hash members b c knows → r ∈ c.published →
+  | receive {c knows} (h r) : Quiet hash members b c knows → r ∈ c.announced →
       Quiet hash members b
         { c with registry := update c.registry h ((c.registry h).merge hash r) } knows
   | sync {e c knew knows} (x y d) :
@@ -514,7 +514,7 @@ inductive Quiet (hash : Value → Nat) (members : List Host) (b : Band Host Valu
         (fun h a => knows h a ∨ (h = y ∧ knew x a))
 
 theorem Sound.mergeAll {b : Band Host Value} (s : Sound hash b) (h : Host)
-    {rs : List (Record Host Value)} (known : ∀ r, r ∈ rs → r ∈ b.published) :
+    {rs : List (Record Host Value)} (known : ∀ r, r ∈ rs → r ∈ b.announced) :
     Sound hash { b with registry := update b.registry h ((b.registry h).mergeAll hash rs) } := by
   induction rs generalizing b with
   | nil =>
@@ -528,13 +528,13 @@ theorem Sound.mergeAll {b : Band Host Value} (s : Sound hash b) (h : Host)
       intro g g'; funext x; unfold update; split <;> rfl
     simpa [twice, update, Registry.mergeAll] using this
 
-/-- **Agreement.** Once publishing stops, every host that news of `a` has had a
-way to reach holds the latest record that `a` published. -/
+/-- **Agreement.** Once announcing stops, every host that news of `a` has had a
+way to reach holds the latest record that `a` announced. -/
 theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
     {b c : Band Host Value} {knows : Host → Host → Prop}
     (s : Sound hash b) (q : Quiet hash members b c knows) (h a : Host) (k : knows h a) :
     (c.registry h).digest hash a = (b.disk a).map (Record.version hash) := by
-  have main : Sound hash c ∧ c.disk = b.disk ∧ c.published = b.published ∧ ∀ h a, knows h a →
+  have main : Sound hash c ∧ c.disk = b.disk ∧ c.announced = b.announced ∧ ∀ h a, knows h a →
       AtMost ((b.disk a).map (Record.version hash)) ((c.registry h).digest hash a) := by
     clear k h a
     induction q with
@@ -542,20 +542,20 @@ theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
       refine ⟨s, rfl, rfl, fun h a e => ?_⟩
       subst e; rw [s.remembers]; exact .refl _
     | receive x r _ known ih =>
-      obtain ⟨sc, disk, published, ih⟩ := ih
-      refine ⟨sc.receive x known, disk, published, fun h a k => (ih h a k).trans ?_⟩
+      obtain ⟨sc, disk, announced, ih⟩ := ih
+      refine ⟨sc.receive x known, disk, announced, fun h a k => (ih h a k).trans ?_⟩
       simp only [update]; split
       · subst h; exact Registry.merge_grows hash a
       · exact .refl _
     | @sync e c _ _ x y d _ _ sent before now =>
       obtain ⟨se, _, earlier, before⟩ := before
-      obtain ⟨sc, disk, published, now⟩ := now
-      have known : ∀ r, r ∈ (e.registry x).missingFrom hash members d → r ∈ c.published :=
+      obtain ⟨sc, disk, announced, now⟩ := now
+      have known : ∀ r, r ∈ (e.registry x).missingFrom hash members d → r ∈ c.announced :=
         fun r hr => by
           obtain ⟨a, held⟩ := Registry.missingFrom_held hash hr
-          rw [published, ← earlier]
+          rw [announced, ← earlier]
           exact se.genuine x a r held
-      refine ⟨sc.mergeAll y known, disk, published, fun h a k => ?_⟩
+      refine ⟨sc.mergeAll y known, disk, announced, fun h a k => ?_⟩
       simp only [update]
       rcases k with k | ⟨rfl, k⟩
       · refine (now h a k).trans ?_

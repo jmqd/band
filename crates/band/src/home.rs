@@ -28,7 +28,7 @@ impl Home {
 
     /// Returns this host's keys, creating them on first use. Once this
     /// returns, they survive a power cut.
-    pub fn init(&self) -> Result<Keys> {
+    pub fn keygen(&self) -> Result<Keys> {
         if let Err(e) = DirBuilder::new().mode(0o700).create(&self.0)
             && e.kind() != ErrorKind::AlreadyExists
         {
@@ -133,14 +133,14 @@ impl Home {
 }
 
 /// A home that no other process can lock. Two daemons that shared one would
-/// each publish under the same sequence numbers.
+/// each announce under the same sequence numbers.
 pub struct LockedHome {
     home: Home,
     _lock: File,
 }
 
 impl LockedHome {
-    /// Returns the last record that this host published, if it ever has.
+    /// Returns the last record that this host announced, if it ever has.
     pub fn record(&self) -> Result<Option<Record>> {
         let path = self.home.record_path();
         let bytes = match fs::read(&path) {
@@ -152,7 +152,7 @@ impl LockedHome {
             .with_context(|| format!("{} does not hold a valid record", path.display()))?;
         ensure!(
             record.kind() == Kind::Value,
-            "{} holds the start of a session, not a published value",
+            "{} holds the start of a session, not an announced value",
             path.display()
         );
 
@@ -206,7 +206,7 @@ fn flush_directory(path: &Path) -> io::Result<()> {
 
 fn read_seed(path: &Path) -> Result<[u8; 32]> {
     let bytes = fs::read(path)
-        .with_context(|| format!("cannot read {}; run `band init` first", path.display()))?;
+        .with_context(|| format!("cannot read {}; run `band keygen` first", path.display()))?;
 
     bytes
         .try_into()

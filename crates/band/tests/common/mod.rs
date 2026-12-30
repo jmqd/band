@@ -64,13 +64,13 @@ pub fn endpoint(key: SecretKey) -> Builder {
 pub fn hosts<const N: usize>(dir: &TempDir) -> [Host; N] {
     std::array::from_fn(|n| {
         let home = dir.path().join(n.to_string());
-        let init = band().arg("init").arg("--home").arg(&home).output();
-        let init = init.expect("band init runs");
-        assert!(init.status.success(), "{init:?}");
+        let keygen = band().arg("keygen").arg("--home").arg(&home).output();
+        let keygen = keygen.expect("band keygen runs");
+        assert!(keygen.status.success(), "{keygen:?}");
 
         Host {
             home,
-            line: format!("{} 127.0.0.1:{}", stdout(&init).trim(), free_port()),
+            line: format!("{} 127.0.0.1:{}", stdout(&keygen).trim(), free_port()),
         }
     })
 }
@@ -114,7 +114,7 @@ impl Host {
 
     pub fn daemon_every(&self, seconds: &str, members: &Path) -> Command {
         let mut command = band();
-        command.arg("run").arg("--home").arg(&self.home);
+        command.arg("daemon").arg("--home").arg(&self.home);
         command.arg("--members").arg(members);
         command.arg(format!("--sync-every={seconds}"));
         command
@@ -148,7 +148,7 @@ impl Running {
         let mut child = daemon
             .stdout(Stdio::piped())
             .spawn()
-            .expect("band run starts");
+            .expect("the daemon starts");
         let output = child.stdout.take().expect("stdout is piped");
         let running = Running(child);
         let mut line = String::new();
@@ -187,9 +187,9 @@ impl Host {
         finish(self.command(name, input))
     }
 
-    /// Publishes `value` and returns its sequence number.
-    pub fn publish(&self, value: &str) -> u64 {
-        let output = self.ask("publish", &[value]);
+    /// Announcees `value` and returns its sequence number.
+    pub fn announce(&self, value: &str) -> u64 {
+        let output = self.ask("announce", &[value]);
         assert!(output.status.success(), "{output:?}");
         stdout(&output).trim().parse().expect("a sequence number")
     }
@@ -197,7 +197,7 @@ impl Host {
     /// What this host's daemon knows of `about`: whether it is up, and then
     /// `<sequence> <value>` or `-`.
     fn view_of(&self, about: &Host) -> [String; 2] {
-        let output = self.ask("records", &[]);
+        let output = self.ask("members", &[]);
         assert!(output.status.success(), "{output:?}");
         let output = stdout(&output);
         let mut fields = line_about(&output, about).splitn(3, ' ').skip(1);

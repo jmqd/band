@@ -26,7 +26,7 @@
 //! - After a complete sync, both hosts hold the greater record of the two for
 //!   every author and kind, and the later heartbeat.
 //! - A session never touches a value record, so a host that restarts cannot
-//!   replace what it has published.
+//!   replace what it has announced.
 //!
 //! `proofs/` proves these over a model of this file, except that authors are
 //! members, that signatures hold and that nobody can invert a hash. The model
@@ -217,7 +217,7 @@ impl Registry {
         std::mem::take(&mut self.news)
     }
 
-    /// The sequence number for the next value that `id` publishes.
+    /// The sequence number for the next value that `id` announces.
     pub fn next_seq(&self, id: &HostId) -> u64 {
         self.get(id).map_or(1, |held| held.version().seq() + 1)
     }
