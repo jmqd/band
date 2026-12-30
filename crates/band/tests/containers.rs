@@ -483,6 +483,7 @@ impl Machine {
             truncate --size 64M /image; mkfs.ext4 -q /image
             mkdir /disk; mount -o loop /image /disk",
         );
+
         machine
     }
 

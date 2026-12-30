@@ -127,6 +127,7 @@ impl Registry {
                     latest: Heartbeat::anchor(&record),
                     record,
                 });
+
                 true
             }
         }

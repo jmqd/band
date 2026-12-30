@@ -181,6 +181,10 @@ impl Daemon {
         self.working_key.id()
     }
 
+    fn peers(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().filter(|member| member.id != self.id())
+    }
+
     /// Signs `value` as this host's newest record and returns its sequence
     /// number. Other hosts learn of it by gossip.
     fn publish(&self, value: &[u8]) -> Result<u64> {
@@ -203,10 +207,146 @@ impl Daemon {
         Ok(seq)
     }
 
-    /// Syncs with `peer` once in every `cycle`, for as long as the daemon runs.
-    /// Each peer has a task of its own, so a dead one holds up no other, and
-    /// each starts at a random moment, which spreads news fast.
-    async fn gossip(self: Arc<Self>, peer: Member, cycle: Duration) {
+    /// Counts off this host's ticks: at each, it shows that it is up and looks
+    /// for hosts that have gone quiet.
+    async fn keep_time(self: Arc<Self>) {
+        let mut ticks = interval(self.sync_every);
+        // A host that was frozen must not count the ticks it missed.
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            ticks.tick().await;
+            self.beat();
+            let quiet = lock(&self.registry).tick();
+
+            for peer in quiet.iter().filter_map(|id| self.members.get(id)) {
+                tokio::spawn(self.clone().check(*peer));
+            }
+        }
+    }
+
+    /// Shows a sign of life, in a new session if there is no usable one.
+    fn beat(&self) {
+        let id = self.id();
+        let mut heart = lock(&self.heart);
+        let held = lock(&self.registry).session(&id);
+        let beat = heart
+            .as_mut()
+            .filter(|heart| held == Some(heart.session()))
+            .and_then(Heart::beat);
+
+        let beat = beat.or_else(|| {
+            if heart
+                .as_ref()
+                .is_some_and(|heart| held > Some(heart.session()))
+            {
+                log(format_args!(
+                    "the band had a later session of this host. If this keeps \
+                     happening, another daemon is running with the same keys"
+                ));
+            }
+
+            // The clock puts a new session above those of earlier runs, which
+            // this host no longer knows. If the clock is wrong, the band sends
+            // the greater one back, and the next beat goes above that.
+            let now = UNIX_EPOCH
+                .elapsed()
+                .map_or(0, |time| time.as_millis() as u64);
+            let number = held.map_or(now, |held| now.max(held.seq() + 1));
+            let (session, record) = Heart::start(&self.working_key, number, rand::random());
+            lock(&self.registry).merge(record);
+            heart.insert(session).beat()
+        });
+
+        let mut registry = lock(&self.registry);
+
+        if let Some(beat) = beat {
+            registry.hear(&id, &beat);
+        }
+
+        registry.met(&id);
+        drop(registry);
+        self.note_news();
+    }
+
+    /// Dials a host that has gone quiet, to tell one that has died from one
+    /// whose signs of life are only slow to get here.
+    async fn check(self: Arc<Self>, peer: Member) {
+        // On a bad network a single ping can fail by chance.
+        if self.ping(&peer).await.is_ok() {
+            return;
+        }
+
+        if let Err(e) = self.ping(&peer).await {
+            lock(&self.registry).unanswered(&peer.id);
+            log(format_args!(
+                "{} is quiet and does not answer: {e:#}",
+                peer.id
+            ));
+        }
+    }
+
+    /// Wakes [`Self::pass_on_news`] if the registry has had news.
+    fn note_news(&self) {
+        let count = lock(&self.registry).news();
+        self.news.send_if_modified(|noted| {
+            let more = count > *noted;
+            *noted = count.max(*noted);
+            more
+        });
+    }
+
+    async fn pass_on_news(self: Arc<Self>) {
+        let mut news = self.news.subscribe();
+        let mut rounds = interval(NEWS_INTERVAL);
+        rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        while news.changed().await.is_ok() {
+            rounds.tick().await;
+            self.spread(NEWS_INTERVAL).await;
+        }
+    }
+
+    /// Syncs with a few random peers at once. Returns when all are done or
+    /// `patience` runs out, and lets any that are still going finish.
+    async fn spread(self: &Arc<Self>, patience: Duration) {
+        let up: Vec<HostId> = lock(&self.registry)
+            .iter()
+            .filter(|(_, liveness, _)| matches!(liveness, Liveness::Alive | Liveness::Unknown))
+            .map(|(id, ..)| *id)
+            .collect();
+        let up = up.iter().filter(|id| **id != self.id());
+        let peers = up.filter_map(|id| self.members.get(id)).copied();
+        let mut syncs: JoinSet<_> = peers
+            .sample(&mut rand::rng(), FANOUT)
+            .into_iter()
+            .map(|peer| {
+                let daemon = self.clone();
+                // If this fails, the regular sync with the same peer logs why.
+                async move { drop(daemon.sync(&peer).await) }
+            })
+            .collect();
+        let finish = async { while syncs.join_next().await.is_some() {} };
+        drop(timeout(patience, finish).await);
+        syncs.detach_all();
+    }
+
+    /// Tells the band that this host is going, so that nobody waits for it.
+    async fn leave(self: &Arc<Self>) {
+        let Some(heart) = lock(&self.heart).take() else {
+            return;
+        };
+
+        lock(&self.registry).hear(&self.id(), &heart.stop());
+        self.spread(REPLY_TIMEOUT).await;
+    }
+
+    /// Syncs with `peer` regularly, for as long as the daemon runs. Each peer
+    /// has a task of its own, so a dead one holds up no other, and each starts
+    /// at a random moment, which spreads heartbeats fast.
+    async fn gossip(self: Arc<Self>, peer: Member) {
+        // On average this host then starts one sync in every `sync_every`.
+        let cycle = self.sync_every * self.peers().count() as u32;
         sleep(cycle.mul_f64(rand::random())).await;
         let mut turns = interval(cycle);
         turns.set_missed_tick_behavior(MissedTickBehavior::Delay);

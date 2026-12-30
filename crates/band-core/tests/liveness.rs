@@ -31,6 +31,7 @@ fn liveness(registry: &Registry, host: usize) -> Liveness {
     let (_, liveness, _) = members
         .find(|(member, ..)| **member == id(host))
         .expect("every host is a member");
+
     liveness
 }
 
