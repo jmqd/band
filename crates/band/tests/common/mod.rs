@@ -130,7 +130,7 @@ impl Running {
 impl Host {
     /// Checks that the daemon refuses to start, and says why.
     pub fn fails_to_run(&self, members: &Path, why: &str) {
-        let output = self.daemon(members).output().expect("band runs");
+        let output = finish(self.daemon(members));
         assert!(!output.status.success(), "{output:?}");
         assert!(stderr(&output).contains(why), "{output:?}");
     }
@@ -141,22 +141,8 @@ impl Host {
         command
     }
 
-    /// Runs a command to its end, and fails if the daemon never answers it.
     pub fn ask(&self, name: &str, input: &[&str]) -> Output {
-        let mut command = self.command(name, input);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let child = command.spawn().expect("band runs");
-        let pid = child.id();
-        let (done, output) = mpsc::channel();
-        thread::spawn(move || done.send(child.wait_with_output()));
-
-        match output.recv_timeout(PATIENCE) {
-            Ok(output) => output.expect("the command can be waited for"),
-            Err(_) => {
-                terminate(pid);
-                panic!("`band {name}` got no answer")
-            }
-        }
+        finish(self.command(name, input))
     }
 
     /// Publishes `value` and returns its sequence number.
@@ -195,6 +181,23 @@ pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
 
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs a command to its end, and fails if it does not get there in time.
+fn finish(mut command: Command) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn().expect("band runs");
+    let pid = child.id();
+    let (done, output) = mpsc::channel();
+    thread::spawn(move || done.send(child.wait_with_output()));
+
+    match output.recv_timeout(PATIENCE) {
+        Ok(output) => output.expect("the command can be waited for"),
+        Err(_) => {
+            terminate(pid);
+            panic!("{command:?} did not end")
+        }
     }
 }
 

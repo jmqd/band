@@ -102,9 +102,11 @@ pub async fn run(home: Home, members: Members) -> Result<()> {
         registry: Mutex::new(registry),
     });
     let peers = daemon.members.iter().filter(|member| member.id != id);
-    let cycle = GOSSIP_INTERVAL.mul_f64(daemon.members.iter().len() as f64 - 1.0);
+    let peers: Vec<Member> = peers.copied().collect();
+    let cycle = GOSSIP_INTERVAL * peers.len() as u32;
     let mut gossip: JoinSet<()> = peers
-        .map(|&peer| daemon.clone().gossip(peer, cycle))
+        .into_iter()
+        .map(|peer| daemon.clone().gossip(peer, cycle))
         .collect();
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),

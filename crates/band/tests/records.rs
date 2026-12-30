@@ -147,7 +147,7 @@ fn a_host_outside_the_band_neither_learns_nor_teaches() {
 }
 
 #[test]
-fn a_daemon_refuses_a_record_that_is_damaged_or_not_its_own() {
+fn a_daemon_refuses_a_record_that_it_cannot_trust_or_read() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
@@ -167,6 +167,12 @@ fn a_daemon_refuses_a_record_that_is_damaged_or_not_its_own() {
 
     fs::copy(theirs, mine).unwrap();
     hosts[0].fails_to_run(&members, "another host");
+
+    // Whatever cannot be read may be a record, so it must not count as none.
+    let unreadable = hosts[1].home.join("record");
+    fs::remove_file(&unreadable).unwrap();
+    fs::create_dir(&unreadable).unwrap();
+    hosts[1].fails_to_run(&members, "cannot read");
 }
 
 #[test]

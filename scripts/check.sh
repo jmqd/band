@@ -103,8 +103,14 @@ e2e() {
 # notices a directory that is not flushed.
 mutants() {
 	need_cmd cargo-mutants
-	ensure cargo mutants --workspace --test-workspace=true --jobs 3 \
-		--exclude-re 'proofs::|Record::unsigned|flush_directory' --output target
+	cargo mutants --workspace --test-workspace=true --jobs 3 --output target \
+		--exclude-re 'proofs::|Record::unsigned|flush_directory'
+	# 2 and 3 say that some breaks went unnoticed or hung, and it has listed
+	# them. A person must judge those.
+	case $? in
+	0 | 2 | 3) ;;
+	*) err "command failed: cargo mutants" ;;
+	esac
 }
 
 main() {

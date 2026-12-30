@@ -3,10 +3,10 @@
 mod common;
 
 use std::{
-    fs,
+    fs::{self, Permissions},
     io::{Read, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
 };
 
 use common::{Host, band, hosts, members, stderr, stdout};
@@ -51,6 +51,19 @@ fn a_reader_that_leaves_early_gets_no_panic() {
         .output()
         .unwrap();
     assert!(!stderr(&output).contains("panicked"), "{output:?}");
+}
+
+/// systemd keeps the homes of its dynamic users under such a directory.
+#[test]
+fn init_works_under_a_directory_that_it_may_not_read() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("private");
+    let home = parent.join("band");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&parent, Permissions::from_mode(0o311)).unwrap();
+    let init = band().args(["init", "--home"]).arg(&home).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
