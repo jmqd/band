@@ -8,7 +8,7 @@ mod liveness;
 mod record;
 mod registry;
 
-pub use liveness::{BEATS, Heart, Heartbeat, Liveness, QUIET_LIMIT};
+pub use liveness::{CHAIN_LEN, Heart, Heartbeat, Liveness, QUIET_LIMIT};
 pub use record::{
     HostId, Kind, ParseHostIdError, Record, RecordError, ValueTooLong, Version, WorkingKey,
 };

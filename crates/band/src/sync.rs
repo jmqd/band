@@ -12,7 +12,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, ensure};
-use band_core::{Digest, Record, Registry};
+use band_core::{Digest, HostId, Record, Registry};
 use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -26,13 +26,14 @@ pub const ALPN: &[u8] = b"band/sync/1";
 /// band each way, so a larger one needs another way to compare.
 pub const MAX_MEMBERS: usize = 1_000;
 
-/// Returns once this host has every record that the other end had to give, and
-/// has written every record that the other end lacked.
+/// Returns once this host has every record that `peer`, at the other end, had
+/// to give, and has written every record that it lacked.
 ///
 /// Records take effect as they arrive, so an exchange that breaks off still
 /// makes progress. Nothing here limits how long the other end may take.
 pub async fn exchange(
     registry: &Mutex<Registry>,
+    peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
 ) -> Result<()> {
@@ -44,7 +45,7 @@ pub async fn exchange(
         read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)),
     )?;
     let theirs = Digest::decode(&theirs)?;
-    lock(registry).hear_all(&theirs);
+    hear(registry, &theirs);
     let mut missing = lock(registry).missing_from(&theirs);
     // A host that has just started asks many others at once. In a fixed order
     // they would all send it the same records first.
@@ -63,7 +64,7 @@ pub async fn exchange(
 
             if frame.is_empty() {
                 // The heartbeats of sessions that have only now arrived.
-                lock(registry).hear_all(&theirs);
+                hear(registry, &theirs);
                 return Ok(());
             }
 
@@ -72,7 +73,17 @@ pub async fn exchange(
         }
     };
     try_join!(give, take)?;
+    lock(registry).answered(peer);
     Ok(())
+}
+
+/// Lets go of the lock after each heartbeat. The first one from a session can
+/// take a thousand hashes to check, and a host that starts gets one from every
+/// member.
+fn hear(registry: &Mutex<Registry>, digest: &Digest) {
+    for (id, heartbeat) in digest.heartbeats() {
+        lock(registry).hear(id, heartbeat);
+    }
 }
 
 /// Locks what a panicking thread may have held. Nothing kept behind a lock

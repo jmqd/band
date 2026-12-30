@@ -40,9 +40,10 @@ enum Command {
         #[arg(long)]
         members: PathBuf,
         /// How often to sync with another member and show that this host is
-        /// up, from 0.1 to 3600. News does not wait for this. A host that is
-        /// quiet for six times as long is dialed, and is silent if it does not
-        /// answer. Hosts may differ.
+        /// up, from 0.1 to 3600. News does not wait for this. Hosts may
+        /// differ. One that is quiet for six times as long, by its own interval
+        /// or the observer's, whichever is longer, is dialed, and is silent if
+        /// it does not answer.
         #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = parse_interval)]
         sync_every: Duration,
     },

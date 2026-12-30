@@ -9,7 +9,7 @@
 //! | 24, 25 | [`Kind::format`]: kind, version and algorithm  |
 //! | 2592   | the author's public key                        |
 //! | 8      | sequence number, big-endian                    |
-//! | 0–1024 | value; in a session, the 32-byte anchor        |
+//! | 0–1024 | value; in a session, 36 bytes that open it     |
 //! | 4627   | signature                                      |
 //!
 //! The format fixes the length of every field but the value, so the total
@@ -24,14 +24,15 @@ use aws_lc_rs::{
 use data_encoding::HEXLOWER;
 use thiserror::Error;
 
-use crate::liveness::Token;
+use crate::liveness::Opening;
 
 /// What a record says. Each kind has its own sequence numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A value that the host publishes.
     Value,
-    /// The anchor of a hash chain, whose tokens show that the host is up.
+    /// The anchor of a hash chain, whose links show that the host is up, and
+    /// how often it means to reveal one.
     Session,
 }
 
@@ -50,7 +51,7 @@ impl Kind {
     fn allows(self, value: &[u8]) -> bool {
         match self {
             Self::Value => value.len() <= Record::MAX_VALUE_LEN,
-            Self::Session => value.len() == Token::LEN,
+            Self::Session => value.len() == Opening::LEN,
         }
     }
 
@@ -164,8 +165,8 @@ impl WorkingKey {
         Ok(self.seal(Kind::Value, seq, value))
     }
 
-    pub(crate) fn sign_session(&self, number: u64, anchor: &Token) -> Record {
-        self.seal(Kind::Session, number, anchor.as_bytes())
+    pub(crate) fn sign_session(&self, seq: u64, opening: &[u8; Opening::LEN]) -> Record {
+        self.seal(Kind::Session, seq, opening)
     }
 
     fn seal(&self, kind: Kind, seq: u64, value: &[u8]) -> Record {
@@ -314,7 +315,7 @@ impl fmt::Debug for Record {
     }
 }
 
-pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = digest::Context::new(&SHA256);
     parts.iter().for_each(|part| hash.update(part));
     let hash = hash.finish();

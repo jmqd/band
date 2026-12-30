@@ -1,15 +1,25 @@
 //! What signs of life promise: nobody can fake one, a host that dies does not
 //! look alive for long, and one that is up is not called silent.
 
-use std::sync::LazyLock;
+use std::{
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use band_core::{
-    BEATS, Digest, Heart, Heartbeat, HostId, Kind, Liveness, QUIET_LIMIT, Record, Registry,
-    WorkingKey,
+    CHAIN_LEN, Digest, Heart, HostId, Liveness, QUIET_LIMIT, Record, Registry, WorkingKey,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 
 const HOSTS: usize = 4;
+const EVERY: Duration = Duration::from_secs(1);
+
+/// The length of a session's version, and of a heartbeat's count and link,
+/// which end each entry of a digest.
+const HEARTBEAT_LEN: usize = 40 + 2 + 32;
 
 static KEYS: LazyLock<[WorkingKey; HOSTS]> =
     LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
@@ -22,163 +32,274 @@ fn empty() -> Registry {
     Registry::new(KEYS.iter().map(WorkingKey::id))
 }
 
-fn session(host: usize, number: u64) -> (Heart, Record) {
-    Heart::start(&KEYS[host], number, [number as u8; 32])
+/// Never gives the same one twice, as a daemon never does.
+fn secret() -> [u8; 32] {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut secret = [0; 32];
+    secret[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    secret
 }
 
-fn liveness(registry: &Registry, host: usize) -> Liveness {
-    let mut members = registry.iter();
-    let (_, liveness, _) = members
-        .find(|(member, ..)| **member == id(host))
-        .expect("every host is a member");
-
-    liveness
+/// A running host: what it knows, and its own session.
+struct Host {
+    n: usize,
+    registry: Registry,
+    heart: Heart,
 }
 
-fn beats(heart: &mut Heart, count: usize) -> Heartbeat {
-    (0..count)
-        .map(|_| heart.beat().expect("the session is not spent"))
-        .last()
-        .expect("at least one beat")
+impl Host {
+    fn start(n: usize, now: u64) -> Self {
+        Self::start_with(n, now, EVERY, secret())
+    }
+
+    fn start_with(n: usize, now: u64, every: Duration, secret: [u8; 32]) -> Self {
+        let mut registry = empty();
+        let heart = Heart::open(&KEYS[n], &mut registry, every, now, secret);
+        Self { n, registry, heart }
+    }
+
+    fn beat(&mut self, now: u64) {
+        self.heart
+            .beat(&KEYS[self.n], &mut self.registry, now, secret());
+    }
+
+    fn beats(&mut self, count: usize) {
+        (0..count).for_each(|_| self.beat(0));
+    }
+
+    fn leave(&mut self) {
+        self.heart
+            .leave(&KEYS[self.n], &mut self.registry, 0, secret());
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.heart.is_superseded(&KEYS[self.n], &self.registry)
+    }
 }
 
-/// One complete sync, as the daemon runs it.
+/// `to` learns all that `from` can tell it.
+fn tell(from: &Registry, to: &mut Registry) {
+    let digest = from.digest();
+
+    for record in from.missing_from(&to.digest()) {
+        to.merge(record);
+    }
+
+    for (id, heartbeat) in digest.heartbeats() {
+        to.hear(id, heartbeat);
+    }
+}
+
 fn sync(a: &mut Registry, b: &mut Registry) {
-    let digests = [a.digest(), b.digest()];
-    a.hear_all(&digests[1]);
-    b.hear_all(&digests[0]);
-    let to_b = a.missing_from(&digests[1]);
-    let to_a = b.missing_from(&digests[0]);
-
-    for record in to_a {
-        a.merge(record);
-    }
-
-    for record in to_b {
-        b.merge(record);
-    }
-
-    a.hear_all(&digests[1]);
-    b.hear_all(&digests[0]);
+    tell(a, b);
+    tell(b, a);
 }
 
-fn quiet_for(registry: &mut Registry, ticks: u32) -> Vec<HostId> {
-    (0..ticks).flat_map(|_| registry.tick()).collect()
+/// Whether `now` still holds all that `before` did, or something later.
+fn is_not_behind(now: &Registry, before: &Registry) -> bool {
+    let mut again = now.clone();
+    tell(before, &mut again);
+    again.digest() == now.digest()
+}
+
+fn quiet_for(registry: &mut Registry, ticks: u64) -> Vec<HostId> {
+    (0..ticks).flat_map(|_| registry.tick(EVERY)).collect()
 }
 
 #[test]
-fn a_session_lasts_for_all_its_beats_and_can_then_be_replaced() {
-    let mut registry = empty();
-    let (mut heart, record) = session(0, 1);
-    assert_eq!(record.kind(), Kind::Session);
-    assert!(registry.merge(record));
-    let mut last = registry.digest();
+fn a_host_that_stays_up_renews_its_session_and_is_heard_throughout() {
+    let mut host = Host::start(0, 1);
+    let mut witness = empty();
+    tell(&host.registry, &mut witness);
+    let mut sessions = 1;
 
-    for _ in 1..BEATS {
-        let beat = heart.beat().expect("the session is not spent");
-        registry.hear(&id(0), &beat);
-        assert_ne!(registry.digest(), last, "a beat was not taken");
-        last = registry.digest();
+    for _ in 0..3 * usize::from(CHAIN_LEN) {
+        host.beat(1);
+        sessions += host.registry.missing_from(&witness.digest()).len();
+        let before = witness.digest();
+        tell(&host.registry, &mut witness);
+        assert_ne!(witness.digest(), before, "a beat was not taken");
+        assert_eq!(witness.digest(), host.registry.digest());
     }
 
-    assert_eq!(heart.beat(), None);
-    assert_eq!(liveness(&registry, 0), Liveness::Alive);
-
-    let (_, renewed) = session(0, 2);
-    assert!(registry.merge(renewed));
-    assert_eq!(liveness(&registry, 0), Liveness::Alive);
+    assert_eq!(witness.liveness(&id(0)), Liveness::Alive);
+    assert_eq!(sessions, 4);
 }
 
 #[test]
 fn a_host_that_leaves_is_seen_to_leave_until_it_returns() {
-    let mut registry = empty();
-    let (heart, record) = session(0, 1);
-    registry.merge(record);
-    // Whoever missed every beat still understands the last word.
-    let farewell = heart.stop();
-    registry.hear(&id(0), &farewell);
-    assert_eq!(liveness(&registry, 0), Liveness::Left);
+    let mut host = Host::start(0, 1);
+    let mut witness = empty();
+    tell(&host.registry, &mut witness);
+    // Whoever missed every beat still understands the farewell.
+    host.leave();
+    tell(&host.registry, &mut witness);
+    assert_eq!(witness.liveness(&id(0)), Liveness::Left);
     // Nobody needs to dial it.
-    assert_eq!(quiet_for(&mut registry, 2 * QUIET_LIMIT).len(), HOSTS - 1);
+    assert_eq!(quiet_for(&mut witness, 2 * QUIET_LIMIT).len(), HOSTS - 1);
 
-    registry.merge(session(0, 2).1);
-    assert_eq!(liveness(&registry, 0), Liveness::Alive);
-    registry.hear(&id(0), &farewell);
-    assert_eq!(liveness(&registry, 0), Liveness::Alive);
+    tell(&Host::start(0, 2).registry, &mut witness);
+    assert_eq!(witness.liveness(&id(0)), Liveness::Alive);
+    tell(&host.registry, &mut witness);
+    assert_eq!(witness.liveness(&id(0)), Liveness::Alive);
 }
 
 #[test]
-fn the_last_words_of_a_dead_host_do_not_make_it_look_alive() {
-    let (mut heart, record) = session(0, 1);
-    let mut witness = empty();
-    witness.merge(record);
-    witness.hear(&id(0), &beats(&mut heart, 40));
-
+fn an_old_heartbeat_of_a_dead_host_does_not_make_it_look_alive() {
+    let mut host = Host::start(0, 1);
+    host.beats(40);
     let mut late = empty();
-    sync(&mut late, &mut witness);
-    sync(&mut late, &mut witness);
-    assert_eq!(late.digest(), witness.digest());
-    assert_eq!(liveness(&late, 0), Liveness::Unknown);
+    tell(&host.registry, &mut late);
+    tell(&host.registry, &mut late);
+    assert_eq!(late.digest(), host.registry.digest());
+    assert_eq!(late.liveness(&id(0)), Liveness::Unknown);
 
     // A host that is up moves on.
-    witness.hear(&id(0), &beats(&mut heart, 1));
-    sync(&mut late, &mut witness);
-    assert_eq!(liveness(&late, 0), Liveness::Alive);
+    host.beat(1);
+    tell(&host.registry, &mut late);
+    assert_eq!(late.liveness(&id(0)), Liveness::Alive);
 }
 
 #[test]
 fn a_host_is_dialed_once_when_quiet_and_silent_only_if_it_does_not_answer() {
     let mut registry = empty();
-    registry.met(&id(0));
+    registry.answered(&id(0));
     assert_eq!(quiet_for(&mut registry, QUIET_LIMIT - 1), []);
     registry.unanswered(&id(0));
-    assert_eq!(liveness(&registry, 0), Liveness::Alive, "not quiet enough");
-    assert!(registry.tick().contains(&id(0)));
-    assert_eq!(liveness(&registry, 0), Liveness::Alive, "not dialed yet");
+    assert_eq!(
+        registry.liveness(&id(0)),
+        Liveness::Alive,
+        "not quiet enough"
+    );
+    assert!(registry.tick(EVERY).contains(&id(0)));
+    assert!(registry.is_quiet(&id(0)));
+    assert_eq!(registry.liveness(&id(0)), Liveness::Alive, "not dialed yet");
 
     // It answers this time.
-    registry.met(&id(0));
+    registry.answered(&id(0));
+    assert!(!registry.is_quiet(&id(0)));
     assert_eq!(quiet_for(&mut registry, QUIET_LIMIT), [id(0)]);
     registry.unanswered(&id(0));
-    assert_eq!(liveness(&registry, 0), Liveness::Silent);
+    assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
     assert_eq!(quiet_for(&mut registry, 5 * QUIET_LIMIT), []);
 
-    registry.met(&id(0));
-    assert_eq!(liveness(&registry, 0), Liveness::Alive);
+    // It starts for the first time, and this host hears so from another. That
+    // could be old news, so it asks.
+    tell(&Host::start(0, 1).registry, &mut registry);
+    assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
+    assert_eq!(registry.tick(EVERY), [id(0)]);
+    registry.answered(&id(0));
+    assert_eq!(registry.liveness(&id(0)), Liveness::Alive);
+}
+
+#[test]
+fn a_host_that_beats_slowly_is_given_the_time_it_asked_for() {
+    for (every, limit) in [(1, 1), (30, 1), (31, 2), (3600, 120)] {
+        let subject = Host::start_with(0, 1, Duration::from_secs(every), secret());
+        let mut observer = empty();
+        tell(&subject.registry, &mut observer);
+        observer.answered(&id(0));
+        let ticks = (1..).find(|_| observer.tick(Duration::from_secs(30)).contains(&id(0)));
+        assert_eq!(ticks, Some(limit * QUIET_LIMIT), "{every} s");
+    }
+}
+
+/// The clock of a machine without a battery can start far behind.
+#[test]
+fn a_host_whose_clock_went_back_still_gets_through() {
+    let mut witness = empty();
+    let mut before = Host::start(0, 1_000);
+    before.beats(3);
+    before.leave();
+    tell(&before.registry, &mut witness);
+
+    for leaves in [false, true] {
+        let mut host = Host::start(0, 5);
+        host.beat(5);
+        assert!(!host.is_superseded());
+        tell(&host.registry, &mut witness);
+        assert_eq!(
+            witness.liveness(&id(0)),
+            Liveness::Left,
+            "still in the past"
+        );
+
+        // The band tells it of its later session.
+        tell(&witness, &mut host.registry);
+        assert!(host.is_superseded());
+
+        if leaves {
+            host.leave();
+            tell(&host.registry, &mut witness);
+            assert!(is_not_behind(&witness, &host.registry));
+            assert_eq!(witness.liveness(&id(0)), Liveness::Left);
+        } else {
+            host.beat(5);
+            assert!(!host.is_superseded());
+            tell(&host.registry, &mut witness);
+            assert_eq!(witness.liveness(&id(0)), Liveness::Alive);
+            host.leave();
+            tell(&host.registry, &mut witness);
+        }
+
+        assert_eq!(witness.digest(), host.registry.digest());
+    }
+}
+
+/// A virtual machine that goes back to a snapshot repeats itself.
+#[test]
+fn a_host_rolled_back_within_its_session_opens_another() {
+    let [mut first, mut again] = [(); 2].map(|()| Host::start_with(0, 1, EVERY, [7; 32]));
+    let mut witness = empty();
+    first.beats(5);
+    first.leave();
+    tell(&first.registry, &mut witness);
+    again.beats(2);
+    sync(&mut again.registry, &mut witness);
+    assert!(again.is_superseded());
+
+    again.beat(1);
+    tell(&again.registry, &mut witness);
+    assert_eq!(witness.liveness(&id(0)), Liveness::Alive);
 }
 
 #[test]
 fn only_values_and_hosts_that_come_or_go_are_news() {
     let mut registry = empty();
-    let mut news = 0;
-    let mut check = |registry: &Registry, more: u64, what: &str| {
-        news += more;
-        assert_eq!(registry.news(), news, "{what}");
+    let mut is_news = |change: &dyn Fn(&mut Registry)| {
+        change(&mut registry);
+        registry.take_news()
     };
 
     let value = KEYS[0].sign(1, b"up").expect("a short value");
-    registry.merge(value.clone());
-    check(&registry, 1, "a new value");
-    registry.merge(value);
-    check(&registry, 0, "the same value again");
+    assert!(is_news(&|registry| assert!(registry.merge(value.clone()))));
+    assert!(!is_news(&|registry| assert!(
+        !registry.merge(value.clone())
+    )));
 
-    let (mut heart, record) = session(0, 1);
-    registry.merge(record);
-    check(&registry, 1, "a host that starts");
-    registry.hear(&id(0), &beats(&mut heart, 1));
-    registry.hear(&id(0), &beats(&mut heart, 1));
-    check(&registry, 0, "a host that goes on");
+    let mut host = Host::start(0, 1);
+    assert!(is_news(&|registry| tell(&host.registry, registry)));
 
-    let (heart, renewed) = session(0, 2);
-    registry.merge(renewed);
-    check(&registry, 0, "a host that renews its session");
-    let farewell = heart.stop();
-    registry.hear(&id(0), &farewell);
-    check(&registry, 1, "a host that leaves");
-    registry.hear(&id(0), &farewell);
-    check(&registry, 0, "the same farewell again");
-    registry.merge(session(0, 3).1);
-    check(&registry, 1, "a host that returns");
+    for _ in 0..3 {
+        host.beat(1);
+        assert!(!is_news(&|registry| tell(&host.registry, registry)));
+    }
+
+    let mut renewed = Host::start(0, 2);
+    assert!(!is_news(&|registry| tell(&renewed.registry, registry)));
+    renewed.leave();
+    assert!(is_news(&|registry| tell(&renewed.registry, registry)));
+    assert!(!is_news(&|registry| tell(&renewed.registry, registry)));
+    let mut returned = Host::start(0, 3);
+    assert!(is_news(&|registry| tell(&returned.registry, registry)));
+
+    // This time it dies without a word.
+    assert!(!is_news(&|registry| {
+        quiet_for(registry, QUIET_LIMIT);
+        registry.unanswered(&id(0));
+    }));
+    returned = Host::start(0, 4);
+    assert!(is_news(&|registry| tell(&returned.registry, registry)));
 }
 
 proptest! {
@@ -187,25 +308,28 @@ proptest! {
         held in 1..20usize,
         ahead in 1..20usize,
         leaves: bool,
-        at: Index,
+        at in 0..HEARTBEAT_LEN,
         bit in 0..8u32,
     ) {
-        let (mut heart, record) = session(0, 1);
+        let mut host = Host::start(0, 1);
+        host.beats(held);
         let mut registry = empty();
-        registry.merge(record);
-        registry.hear(&id(0), &beats(&mut heart, held));
+        tell(&host.registry, &mut registry);
+        host.beats(ahead);
 
-        let mut sender = registry.clone();
-        let next = beats(&mut heart, ahead);
-        sender.hear(&id(0), &if leaves { heart.stop() } else { next });
-        let mut bytes = sender.digest().encode();
-        // The last fields of the only entry: session, count and token.
-        let heartbeat = bytes.len() - (40 + 2 + 32);
-        let at = heartbeat + at.index(bytes.len() - heartbeat);
-        bytes[at] ^= 1u8 << bit;
+        if leaves {
+            host.leave();
+        }
 
+        let mut bytes = host.registry.digest().encode();
+        let heartbeat = bytes.len() - HEARTBEAT_LEN;
+        bytes[heartbeat + at] ^= 1u8 << bit;
         let before = registry.digest();
-        registry.hear_all(&Digest::decode(&bytes).unwrap());
+
+        for (id, heartbeat) in Digest::decode(&bytes).unwrap().heartbeats() {
+            registry.hear(id, heartbeat);
+        }
+
         prop_assert_eq!(registry.digest(), before);
     }
 
@@ -214,78 +338,67 @@ proptest! {
         order in vec(any::<Index>(), 1..30),
     ) {
         // Two sessions, so that beats of the older one turn up as well.
-        let mut events = vec![];
+        let mut history = vec![];
         for number in [1, 2] {
-            let (mut heart, record) = session(0, number);
-            events.push((record.clone(), None));
-            events.extend((0..5).map(|_| (record.clone(), heart.beat())));
-            events.push((record, Some(heart.stop())));
+            let mut host = Host::start(0, number);
+            history.push(host.registry.clone());
+            for _ in 0..5 {
+                host.beat(number);
+                history.push(host.registry.clone());
+            }
+            host.leave();
+            history.push(host.registry.clone());
         }
 
         let mut registry = empty();
         let mut latest = 0;
         for index in order {
-            let at = index.index(events.len());
-            let (record, beat) = &events[at];
-            registry.merge(record.clone());
-            if let Some(beat) = beat {
-                registry.hear(&id(0), beat);
-            }
+            let at = index.index(history.len());
+            tell(&history[at], &mut registry);
             latest = latest.max(at);
         }
-
-        let (record, beat) = &events[latest];
-        let mut expected = empty();
-        expected.merge(record.clone());
-        if let Some(beat) = beat {
-            expected.hear(&id(0), beat);
-        }
-        prop_assert_eq!(registry.digest(), expected.digest());
+        prop_assert_eq!(registry.digest(), history[latest].digest());
     }
 
     #[test]
     fn a_band_learns_who_is_up_and_keeps_every_value(steps in vec(step(), 0..150)) {
         let mut band = Band::new();
         for step in steps {
-            band.take(step);
-            band.check()?;
+            band.take(step)?;
         }
 
-        // The network heals. Everyone hears of everyone, for long enough to
-        // notice who is quiet.
-        for _ in 0..2 * QUIET_LIMIT {
-            for host in 0..HOSTS {
-                band.tick(host);
+        // The network heals, but only just: each host reaches the next one that
+        // is up, and nobody answers when dialed. Heartbeats must do.
+        let up: Vec<_> = (0..HOSTS).filter(|n| band.is_up(*n)).collect();
+        for _ in 0..3 * QUIET_LIMIT {
+            for n in &up {
+                band.tick(*n, false);
             }
-            for (a, b) in pairs() {
-                band.sync(a, b);
+            for pair in up.windows(2) {
+                band.sync(pair[0], pair[1]);
             }
         }
-        for (observer, subject) in pairs().flat_map(|(a, b)| [(a, b), (b, a)]) {
-            if band.hosts[observer].heart.is_none() {
-                continue;
-            }
-            let seen = liveness(&band.hosts[observer].registry, subject);
-            let host = &band.hosts[subject];
-            if host.heart.is_some() {
-                prop_assert_eq!(seen, Liveness::Alive);
-            } else if seen == Liveness::Left {
-                prop_assert!(host.left);
-            } else {
-                prop_assert_eq!(seen, Liveness::Silent);
-            }
-            // However often a host that is up has restarted, the band has its
-            // value. Nobody may be left who knew that of a host that is down.
-            let value = band.hosts[observer].registry.get(&id(subject));
-            if host.heart.is_some() {
-                prop_assert_eq!(value.map(Record::value), Some(&b"kept"[..]));
+
+        for observer in &up {
+            let registry = &band.up[*observer].as_ref().expect("it is up").registry;
+            for subject in 0..HOSTS {
+                let value = registry.get(&id(subject)).map(Record::value);
+                match registry.liveness(&id(subject)) {
+                    Liveness::Alive => {
+                        prop_assert!(band.is_up(subject));
+                        // However often it restarted, its value is still there.
+                        prop_assert_eq!(value, Some(&b"kept"[..]));
+                    }
+                    // It may have come back since and died before anyone heard.
+                    Liveness::Left => {
+                        prop_assert!(band.has_left[subject] && !band.is_up(subject));
+                    }
+                    Liveness::Silent => prop_assert!(!band.is_up(subject)),
+                    Liveness::Unknown => prop_assert!(false, "no verdict"),
+                }
             }
         }
     }
-}
-
-fn pairs() -> impl Iterator<Item = (usize, usize)> {
-    (0..HOSTS).flat_map(|a| (a + 1..HOSTS).map(move |b| (a, b)))
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +406,7 @@ enum Step {
     Tick { host: usize },
     Sync { a: usize, b: usize },
     Crash { host: usize },
-    Leave { host: usize },
+    Leave { host: usize, told: usize },
     Start { host: usize },
 }
 
@@ -304,144 +417,97 @@ fn step() -> impl Strategy<Value = Step> {
         8 => host().prop_map(|host| Step::Tick { host }),
         6 => (host(), host()).prop_map(|(a, b)| Step::Sync { a, b }),
         1 => host().prop_map(|host| Step::Crash { host }),
-        1 => host().prop_map(|host| Step::Leave { host }),
+        1 => (host(), host()).prop_map(|(host, told)| Step::Leave { host, told }),
         3 => host().prop_map(|host| Step::Start { host }),
     ]
 }
 
-/// A host that is down has no heart, and its registry stays as it was.
-struct Host {
-    registry: Registry,
-    heart: Option<Heart>,
-    left: bool,
-}
-
 struct Band {
-    hosts: [Host; HOSTS],
-    /// Stands for the clock, but one that never moves on, so that hosts must
-    /// learn the number of their last session from the band.
-    first_number: u64,
+    up: [Option<Host>; HOSTS],
+    /// Whether any run of the host has ended in a farewell.
+    has_left: [bool; HOSTS],
 }
 
 impl Band {
+    /// A clock that never moves on, so that hosts must learn the number of
+    /// their last session from the band.
+    const NOW: u64 = 1;
+
     fn new() -> Self {
         let mut band = Self {
-            hosts: std::array::from_fn(|_| Host {
-                registry: empty(),
-                heart: None,
-                left: false,
-            }),
-            first_number: 1,
+            up: [const { None }; HOSTS],
+            has_left: [false; HOSTS],
         };
-        let values: Vec<Record> = KEYS
-            .iter()
-            .map(|key| key.sign(1, b"kept").expect("a short value"))
-            .collect();
-
-        for host in 0..HOSTS {
-            band.start(host);
-
-            for value in &values {
-                band.hosts[host].registry.merge(value.clone());
-            }
-        }
-
+        (0..HOSTS).for_each(|n| band.start(n));
         band
     }
 
-    fn take(&mut self, step: Step) {
-        match step {
-            Step::Tick { host } => self.tick(host),
-            Step::Sync { a, b } => self.sync(a, b),
-            Step::Crash { host } => self.hosts[host].heart = None,
-            Step::Leave { host } => {
-                let host_id = id(host);
-                let host = &mut self.hosts[host];
-
-                if let Some(heart) = host.heart.take() {
-                    host.registry.hear(&host_id, &heart.stop());
-                    host.left = true;
-                }
-            }
-            Step::Start { host } => {
-                if self.hosts[host].heart.is_none() {
-                    self.start(host);
-                }
-            }
-        }
-    }
-
     /// Only the host's own value is on its disk.
-    fn start(&mut self, host: usize) {
-        let mut registry = empty();
-
-        if let Some(value) = self.hosts[host].registry.get(&id(host)) {
-            registry.merge(value.clone());
-        }
-
-        let (heart, record) = session(host, self.first_number);
-        registry.merge(record);
-        self.hosts[host] = Host {
-            registry,
-            heart: Some(heart),
-            left: false,
-        };
+    fn start(&mut self, n: usize) {
+        let mut host = Host::start(n, Self::NOW);
+        host.registry
+            .merge(KEYS[n].sign(1, b"kept").expect("a short value"));
+        self.up[n] = Some(host);
     }
 
-    /// As the daemon does it: beat, in a new session if the band has a later
-    /// one, and dial whoever has gone quiet.
-    fn tick(&mut self, host: usize) {
-        let up = self.hosts.each_ref().map(|host| host.heart.is_some());
-        let Host {
-            registry, heart, ..
-        } = &mut self.hosts[host];
+    fn is_up(&self, n: usize) -> bool {
+        self.up[n].is_some()
+    }
 
-        let Some(heart) = heart else { return };
+    fn take(&mut self, step: Step) -> Result<(), TestCaseError> {
+        let before = self
+            .up
+            .each_ref()
+            .map(|host| host.as_ref().map(|host| host.registry.clone()));
 
-        if registry.session(&id(host)) != Some(heart.session()) {
-            let held = registry.session(&id(host)).expect("it merged its own");
-            let (new, record) = session(host, held.seq() + 1);
-            assert!(registry.merge(record), "a new session is not the greatest");
-            *heart = new;
+        match step {
+            Step::Tick { host } => self.tick(host, true),
+            Step::Sync { a, b } => self.sync(a, b),
+            Step::Crash { host } => self.up[host] = None,
+            Step::Leave { host, told } => {
+                if let Some(leaving) = &mut self.up[host] {
+                    leaving.leave();
+                    self.sync(host, told);
+                    self.up[host] = None;
+                    self.has_left[host] = true;
+                }
+            }
+            Step::Start { host } if self.up[host].is_none() => self.start(host),
+            Step::Start { .. } => {}
         }
 
-        registry.hear(&id(host), &heart.beat().expect("the test is short"));
-        registry.met(&id(host));
+        for (before, host) in before.iter().zip(&self.up) {
+            if let (Some(before), Some(host)) = (before, host) {
+                prop_assert!(is_not_behind(&host.registry, before));
+            }
+        }
 
-        for quiet in registry.tick() {
+        Ok(())
+    }
+
+    fn tick(&mut self, n: usize, answers: bool) {
+        let up = self.up.each_ref().map(Option::is_some);
+        let Some(host) = &mut self.up[n] else { return };
+        host.beat(Self::NOW);
+
+        for quiet in host.registry.tick(EVERY) {
             let dialed = (0..HOSTS).find(|n| id(*n) == quiet).expect("a member");
 
-            if up[dialed] {
-                registry.met(&quiet);
+            if answers && up[dialed] {
+                host.registry.answered(&quiet);
             } else {
-                registry.unanswered(&quiet);
+                host.registry.unanswered(&quiet);
             }
         }
     }
 
     fn sync(&mut self, a: usize, b: usize) {
-        let Ok([first, second]) = self.hosts.get_disjoint_mut([a, b]) else {
+        let Ok([Some(first), Some(second)]) = self.up.get_disjoint_mut([a, b]) else {
             return;
         };
 
-        if first.heart.is_none() || second.heart.is_none() {
-            return;
-        }
-
         sync(&mut first.registry, &mut second.registry);
-        first.registry.met(&id(b));
-        second.registry.met(&id(a));
-    }
-
-    /// A host that is up always takes itself for alive, unless it has just
-    /// learned how its last session ended.
-    fn check(&self) -> Result<(), TestCaseError> {
-        for (n, host) in self.hosts.iter().enumerate() {
-            if host.heart.is_some() {
-                prop_assert_ne!(liveness(&host.registry, n), Liveness::Silent);
-            }
-        }
-
-        Ok(())
+        first.registry.answered(&id(b));
+        second.registry.answered(&id(a));
     }
 }

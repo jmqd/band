@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Result;
 use band::sync::{ALPN, exchange, lock};
-use band_core::{Record, Registry, WorkingKey};
+use band_core::{Heart, Liveness, Record, Registry, WorkingKey};
 use proptest::{
     collection::vec,
     prelude::*,
@@ -30,8 +30,45 @@ static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
         .collect()
 });
 
+/// What each host has shown of itself: two sessions, at every point from
+/// their start to a farewell.
+static SESSIONS: LazyLock<Vec<Registry>> = LazyLock::new(|| {
+    let mut shown = vec![];
+
+    for key in &*KEYS {
+        for number in [1, 2] {
+            let mut registry = holding(&[]);
+            let mut heart = open(key, &mut registry, number);
+            shown.push(registry.clone());
+
+            for _ in 0..3 {
+                heart.beat(key, &mut registry, number, [0; 32]);
+                shown.push(registry.clone());
+            }
+
+            heart.leave(key, &mut registry, number, [0; 32]);
+            shown.push(registry);
+        }
+    }
+
+    shown
+});
+
+fn open(key: &WorkingKey, registry: &mut Registry, number: u64) -> Heart {
+    let every = Duration::from_secs(1);
+    Heart::open(key, registry, every, number, [number as u8; 32])
+}
+
 fn registry() -> impl Strategy<Value = Registry> {
-    vec(select(&RECORDS[..]), 0..8).prop_map(|records| holding(&records))
+    (
+        vec(select(&RECORDS[..]), 0..8),
+        vec(select(&SESSIONS[..]), 0..4),
+    )
+        .prop_map(|(records, sessions)| {
+            sessions
+                .iter()
+                .fold(holding(&records), |held, shown| both(&held, shown))
+        })
 }
 
 fn holding(records: &[Record]) -> Registry {
@@ -49,6 +86,10 @@ fn both(a: &Registry, b: &Registry) -> Registry {
 
     for record in b.missing_from(&a.digest()) {
         both.merge(record);
+    }
+
+    for (id, heartbeat) in b.digest().heartbeats() {
+        both.hear(id, heartbeat);
     }
 
     both
@@ -69,8 +110,8 @@ fn run<T>(test: impl Future<Output = T>) -> T {
         })
 }
 
-/// Syncs two hosts over a pipe that holds `width` bytes. The first host reads
-/// only `cut` bytes before the connection breaks.
+/// Syncs the first two hosts over a pipe that holds `width` bytes. The first
+/// reads only `cut` bytes before the connection breaks.
 fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Result<()>; 2] {
     run(async {
         let (near, far) = duplex(width);
@@ -78,11 +119,11 @@ fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Re
         // the connection close.
         let first = async move {
             let (receive, send) = split(near);
-            exchange(a, send, receive.take(cut)).await
+            exchange(a, &KEYS[1].id(), send, receive.take(cut)).await
         };
         let second = async move {
             let (receive, send) = split(far);
-            exchange(b, send, receive).await
+            exchange(b, &KEYS[0].id(), send, receive).await
         };
         let (first, second) = tokio::join!(first, second);
         [first, second]
@@ -118,8 +159,9 @@ proptest! {
 
         // Nothing was lost and nothing was invented.
         for (now, before) in [(&a, before_a), (&b, before_b)] {
-            prop_assert!(before.missing_from(&lock(now).digest()).is_empty());
-            prop_assert!(lock(now).missing_from(&expected.digest()).is_empty());
+            let now = lock(now);
+            prop_assert_eq!(both(&now, &before).digest(), now.digest());
+            prop_assert_eq!(both(&expected, &now).digest(), expected.digest());
         }
 
         for result in sync(&a, &b, 1 << 16, u64::MAX) {
@@ -134,6 +176,7 @@ proptest! {
         before in registry(),
         pieces in vec(piece(), 0..6),
     ) {
+        let up_before = before.liveness(&KEYS[1].id());
         let mut expected = before.clone();
         for piece in &pieces {
             let Piece::Genuine(record) = piece else { break };
@@ -145,8 +188,11 @@ proptest! {
         let sent = pieces.iter().map(Piece::bytes).fold(digest, |sent, bytes| [sent, bytes].concat());
         let sent = [sent, frame(&[])].concat();
         let registry = Mutex::new(before);
-        let result = run(exchange(&registry, tokio::io::sink(), &sent[..]));
+        let peer = KEYS[1].id();
+        let result = run(exchange(&registry, &peer, tokio::io::sink(), &sent[..]));
         prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
+        // Only a peer that keeps to the protocol counts as up.
+        prop_assert!(honest || lock(&registry).liveness(&peer) == up_before);
         prop_assert_eq!(lock(&registry).digest(), expected.digest());
     }
 }
@@ -189,6 +235,40 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
     [&len.to_be_bytes(), bytes].concat()
 }
 
+/// The host it calls must pass this on, and not take the call itself for proof
+/// that nothing has changed.
+#[test]
+fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
+    let caller = &KEYS[0];
+
+    for returns in [false, true] {
+        let mut called = holding(&[]);
+
+        if returns {
+            called = both(&called, &SESSIONS[0]);
+
+            for _ in 0..10 {
+                called.tick(Duration::from_secs(1));
+            }
+
+            called.unanswered(&caller.id());
+            assert_eq!(called.liveness(&caller.id()), Liveness::Silent);
+        }
+
+        called.take_news();
+        let mut calling = holding(&[]);
+        let _heart = open(caller, &mut calling, 2);
+        let (calling, called) = (Mutex::new(calling), Mutex::new(called));
+
+        for result in sync(&calling, &called, 1 << 16, u64::MAX) {
+            result.unwrap();
+        }
+
+        assert_eq!(lock(&called).liveness(&caller.id()), Liveness::Alive);
+        assert!(lock(&called).take_news(), "returns: {returns}");
+    }
+}
+
 /// Otherwise a host that restarts and asks everyone at once would get the same
 /// few records from all of them.
 #[test]
@@ -204,7 +284,7 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
     let ten = 10
         * full
             .iter()
-            .map(|(_, _, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
+            .map(|(_, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
             .max()
             .unwrap() as u64;
     let got = [(); 2].map(|()| {
@@ -220,13 +300,14 @@ fn a_frame_that_claims_to_be_huge_is_refused_unread() {
     let registry = Mutex::new(holding(&[]));
     let result = run(async {
         let mut sent = vec![];
-        exchange(&registry, &mut sent, &u32::MAX.to_be_bytes()[..]).await
+        let claim = u32::MAX.to_be_bytes();
+        exchange(&registry, &KEYS[1].id(), &mut sent, &claim[..]).await
     });
     let error = result.unwrap_err().to_string();
     assert!(error.contains("4294967295"), "{error}");
 }
 
-/// A daemon built today must still answer one built from the first version.
+/// Daemons that speak this version must keep answering each other.
 #[test]
 fn syncs_keep_their_name() {
     assert_eq!(ALPN, b"band/sync/1");

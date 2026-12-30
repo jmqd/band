@@ -1,33 +1,38 @@
 //! How hosts show that they are up, and how others judge it.
 //!
-//! A host that starts opens a session. It hashes a random secret [`BEATS`]
+//! A host that starts opens a session. It hashes a random secret [`CHAIN_LEN`]
 //! times and signs the last hash, the anchor, into a session record. Then, at
 //! each beat, it reveals the hash before the one it revealed last. Anyone can
-//! check such a token by hashing it, and nobody else can work out the next
-//! one, so tokens need no signature and may pass through any host.
+//! check such a link by hashing it, and nobody else can work out the next one,
+//! so links need no signature and may pass through any host.
 //!
-//! The secret itself is the last token. A host reveals it only to say that it
+//! The secret itself is the last link. A host reveals it only to say that it
 //! is leaving, so a session that ends any other way never shows it.
 //!
 //! What a host concludes from this is a guess. It says when to try something,
 //! never whether that is safe.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
-use crate::record::{Record, Version, WorkingKey, sha256};
+use aws_lc_rs::digest::{SHA256, digest};
 
-/// How many tokens follow a session's anchor. A host that has never seen a
-/// session must hash its token up to this many times, so a longer chain saves
+use crate::{
+    record::{Record, Version, WorkingKey},
+    registry::Registry,
+};
+
+/// How many links follow a session's anchor. A host that has never seen a
+/// session must hash its link up to this many times, so a longer chain saves
 /// signatures and costs hosts that start.
-pub const BEATS: u16 = 1024;
+pub const CHAIN_LEN: u16 = 1024;
 
-/// How many ticks without a sign of life make a host worth dialing.
-pub const QUIET_LIMIT: u32 = 6;
+/// How many beats a host may miss before it is worth dialing.
+pub const QUIET_LIMIT: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Token([u8; Self::LEN]);
+pub(crate) struct Link([u8; Self::LEN]);
 
-impl Token {
+impl Link {
     pub(crate) const LEN: usize = 32;
 
     pub(crate) fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
@@ -38,98 +43,163 @@ impl Token {
         &self.0
     }
 
-    /// The token that was revealed one beat earlier.
+    /// The link that was revealed one beat earlier.
     fn previous(self) -> Self {
-        Self(sha256(&[b"band/beat/0\n", &self.0]))
+        const PREFIX: &[u8; 12] = b"band/beat/0\n";
+        let mut input = [0; PREFIX.len() + Self::LEN];
+        input[..PREFIX.len()].copy_from_slice(PREFIX);
+        input[PREFIX.len()..].copy_from_slice(&self.0);
+        let hash = digest(&SHA256, &input);
+        Self(hash.as_ref().try_into().expect("a SHA-256 hash fits"))
     }
 }
 
-/// A sign of life: the latest token of a session, and its place in the chain.
+/// What a host signs when it opens a session.
+pub(crate) struct Opening {
+    pub(crate) anchor: Link,
+    /// How often this host beats, in milliseconds.
+    pub(crate) every: u32,
+}
+
+impl Opening {
+    pub(crate) const LEN: usize = Link::LEN + size_of::<u32>();
+
+    fn encode(&self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        let (anchor, every) = bytes.split_at_mut(Link::LEN);
+        anchor.copy_from_slice(&self.anchor.0);
+        every.copy_from_slice(&self.every.to_be_bytes());
+        bytes
+    }
+
+    pub(crate) fn of(session: &Record) -> Self {
+        const FITS: &str = "a session record holds an opening";
+        let (anchor, every) = session.value().split_first_chunk().expect(FITS);
+
+        Self {
+            anchor: Link(*anchor),
+            every: u32::from_be_bytes(every.try_into().expect(FITS)),
+        }
+    }
+}
+
+/// A sign of life: the latest link of a session, and its place in the chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heartbeat {
     pub(crate) session: Version,
     pub(crate) count: u16,
-    pub(crate) token: Token,
+    pub(crate) link: Link,
 }
 
 impl Heartbeat {
-    /// Where a session stands before its first beat. The token is its anchor.
-    pub(crate) fn anchor(session: &Record) -> Self {
-        let anchor = session.value().try_into();
-
-        Self {
-            session: session.version(),
-            count: 0,
-            token: Token(anchor.expect("a session record holds an anchor")),
-        }
-    }
-
     /// Whether the host that sent `held` also sent this, later in the same
     /// session.
     pub(crate) fn follows(&self, held: &Self) -> bool {
         self.session == held.session
-            && (held.count + 1..=BEATS).contains(&self.count)
-            && (held.count..self.count).fold(self.token, |token, _| token.previous()) == held.token
+            && (held.count + 1..=CHAIN_LEN).contains(&self.count)
+            && (held.count..self.count).fold(self.link, |link, _| link.previous()) == held.link
     }
 
     pub(crate) fn is_farewell(&self) -> bool {
-        self.count == BEATS
+        self.count == CHAIN_LEN
     }
 }
 
-/// This host's own session.
+/// This host's own session. It reads no clock and makes no secrets, so each
+/// step takes the time, in milliseconds, and a random secret for the session
+/// that it may have to open. A secret must never be used twice.
 pub struct Heart {
-    session: Version,
-    /// The tokens not yet revealed. The secret comes first and goes last.
-    tokens: Vec<Token>,
+    every: Duration,
+    /// What this host has shown last.
+    latest: Heartbeat,
+    /// The links not yet revealed. The secret comes first and goes last.
+    links: Vec<Link>,
 }
 
 impl Heart {
-    /// Opens a session. Others must have the record to make sense of its
-    /// beats. `secret` must be random and never used before.
-    pub fn start(key: &WorkingKey, number: u64, secret: [u8; 32]) -> (Self, Record) {
-        let chain = std::iter::successors(Some(Token(secret)), |token| Some(token.previous()));
-        let mut tokens: Vec<_> = chain.take(usize::from(BEATS) + 1).collect();
-        let anchor = tokens.pop().expect("a chain ends in its anchor");
-        let record = key.sign_session(number, &anchor);
-        let session = record.version();
-        (Self { session, tokens }, record)
-    }
-
-    pub fn session(&self) -> Version {
-        self.session
-    }
-
-    /// Returns the next sign of life, or `None` once only the secret is left.
-    /// Then it is time for a new session.
-    pub fn beat(&mut self) -> Option<Heartbeat> {
-        let [_secret, _next, ..] = self.tokens[..] else {
-            return None;
+    /// Opens a session above any that the registry holds for this host.
+    ///
+    /// The clock puts it above those of earlier runs too, which the registry
+    /// does not know yet. If the clock is wrong, the band sends the greater
+    /// one back, and the next step opens a session above that.
+    pub fn open(
+        key: &WorkingKey,
+        registry: &mut Registry,
+        every: Duration,
+        now: u64,
+        secret: [u8; 32],
+    ) -> Self {
+        let held = registry.heartbeat(&key.id());
+        let number = held.map_or(now, |held| now.max(held.session.seq() + 1));
+        let chain = std::iter::successors(Some(Link(secret)), |link| Some(link.previous()));
+        let mut links: Vec<_> = chain.take(usize::from(CHAIN_LEN) + 1).collect();
+        let anchor = links.pop().expect("a chain ends in its anchor");
+        let opening = Opening {
+            anchor,
+            every: u32::try_from(every.as_millis()).unwrap_or(u32::MAX),
         };
+        let record = key.sign_session(number, &opening.encode());
+        let latest = Heartbeat {
+            session: record.version(),
+            count: 0,
+            link: anchor,
+        };
+        registry.merge(record);
 
-        let token = self.tokens.pop()?;
+        Self {
+            every,
+            latest,
+            links,
+        }
+    }
 
-        Some(Heartbeat {
-            session: self.session,
-            count: BEATS - self.tokens.len() as u16,
-            token,
-        })
+    /// Whether the band has seen more of this host than this daemon has shown.
+    /// Then nobody heeds this session: an earlier run had a greater one, or
+    /// went further in the same one before this host was rolled back.
+    pub fn is_superseded(&self, key: &WorkingKey, registry: &Registry) -> bool {
+        registry.heartbeat(&key.id()) != Some(self.latest)
+    }
+
+    /// Shows a sign of life, in a new session if this one is superseded or
+    /// spent.
+    pub fn beat(&mut self, key: &WorkingKey, registry: &mut Registry, now: u64, secret: [u8; 32]) {
+        if self.is_superseded(key, registry) || self.links.len() <= 1 {
+            *self = Self::open(key, registry, self.every, now, secret);
+        }
+
+        self.reveal(key, registry);
     }
 
     /// Tells the band that this host is leaving on purpose.
-    pub fn stop(self) -> Heartbeat {
-        Heartbeat {
-            session: self.session,
-            count: BEATS,
-            token: self.tokens[0],
+    pub fn leave(&mut self, key: &WorkingKey, registry: &mut Registry, now: u64, secret: [u8; 32]) {
+        if self.is_superseded(key, registry) {
+            *self = Self::open(key, registry, self.every, now, secret);
         }
+
+        self.links.truncate(1);
+        self.reveal(key, registry);
+    }
+
+    fn reveal(&mut self, key: &WorkingKey, registry: &mut Registry) {
+        let Some(link) = self.links.pop() else {
+            return;
+        };
+
+        self.latest = Heartbeat {
+            session: self.latest.session,
+            count: CHAIN_LEN - self.links.len() as u16,
+            link,
+        };
+        registry.hear(&key.id(), &self.latest);
+        registry.answered(&key.id());
     }
 }
 
 /// What this host makes of another. Hosts can differ on this.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Liveness {
     /// Nothing shows that it has been up since this daemon started.
+    #[default]
     Unknown,
     Alive,
     /// It has gone quiet and does not answer.
@@ -151,42 +221,53 @@ impl fmt::Display for Liveness {
 
 /// Judges one host by its signs of life. Time is counted in this host's own
 /// ticks, so one that was frozen does not wake up and find everyone silent.
-#[derive(Clone, Debug)]
-pub(crate) struct Watch {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Detector {
     verdict: Liveness,
     /// Ticks since the last sign of life.
-    quiet: u32,
+    quiet: u64,
+    /// Whether it has been quiet for so long that only an answer will do.
+    due: bool,
 }
 
-impl Watch {
-    pub(crate) fn new() -> Self {
-        Self {
-            verdict: Liveness::Unknown,
-            quiet: 0,
-        }
-    }
-
+impl Detector {
     pub(crate) fn verdict(&self) -> Liveness {
         self.verdict
+    }
+
+    pub(crate) fn is_due(&self) -> bool {
+        self.due
     }
 
     pub(crate) fn alive(&mut self) {
         *self = Self {
             verdict: Liveness::Alive,
             quiet: 0,
+            due: false,
         };
     }
 
-    /// Returns whether the host has just been quiet for long enough to dial.
-    pub(crate) fn tick(&mut self) -> bool {
+    /// Something about the host is new here, but it may be old elsewhere. That
+    /// is enough to give a silent host another chance to answer.
+    pub(crate) fn hint(&mut self) {
+        if self.verdict == Liveness::Silent {
+            self.due = false;
+        }
+    }
+
+    /// Returns whether it is time to dial the host, which is once in each
+    /// spell of `limit` quiet ticks or more.
+    pub(crate) fn tick(&mut self, limit: u64) -> bool {
         self.quiet = self.quiet.saturating_add(1);
-        self.quiet == QUIET_LIMIT
+        let dial = self.quiet >= limit && !self.due;
+        self.due |= dial;
+        dial
     }
 
     /// The host did not answer when dialed. A sign of life that came in
     /// meanwhile counts for more.
     pub(crate) fn unanswered(&mut self) {
-        if self.quiet >= QUIET_LIMIT {
+        if self.due {
             self.verdict = Liveness::Silent;
         }
     }
@@ -196,36 +277,41 @@ impl Watch {
 mod proofs {
     use super::*;
 
-    /// Kani tries every run of this many events.
-    const EVENTS: usize = QUIET_LIMIT as usize + 4;
+    /// Kani tries every run of this many events, for every limit.
+    const EVENTS: usize = 10;
 
-    /// A host is called silent only after it has shown no sign of life for
-    /// the whole limit and then failed to answer.
+    /// A host is called silent only after it has shown no sign of life for the
+    /// whole limit and then failed to answer, and stays so until it shows one.
     #[kani::proof]
     #[kani::unwind(12)]
     fn only_a_quiet_host_that_does_not_answer_is_silent() {
-        let mut watch = Watch::new();
-        let mut quiet = 0;
-        let mut unanswered = false;
+        let limit = kani::any();
+        let mut detector = Detector::default();
+        let (mut quiet, mut dialed, mut silent) = (0, false, false);
 
         for _ in 0..EVENTS {
-            match kani::any_where(|event: &u8| *event < 3) {
+            match kani::any_where(|event: &u8| *event < 4) {
                 0 => {
-                    watch.alive();
-                    (quiet, unanswered) = (0, false);
+                    detector.alive();
+                    (quiet, dialed, silent) = (0, false, false);
                 }
                 1 => {
-                    let due = watch.tick();
+                    let dial = detector.tick(limit);
                     quiet += 1;
-                    assert_eq!(due, quiet == QUIET_LIMIT);
+                    assert_eq!(dial, quiet >= limit && !dialed);
+                    dialed |= dial;
+                }
+                2 => {
+                    detector.unanswered();
+                    silent |= dialed;
                 }
                 _ => {
-                    watch.unanswered();
-                    unanswered |= quiet >= QUIET_LIMIT;
+                    detector.hint();
+                    dialed &= !silent;
                 }
             }
 
-            assert_eq!(watch.verdict() == Liveness::Silent, unanswered);
+            assert_eq!(detector.verdict() == Liveness::Silent, silent);
         }
     }
 }

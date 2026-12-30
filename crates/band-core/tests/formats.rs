@@ -2,11 +2,13 @@
 //! each other. If a test here fails, running bands would stop understanding
 //! one another: add a new format instead of changing this one.
 
+use std::time::Duration;
+
 use band_core::{Heart, Kind, Record, Registry, WorkingKey, ping};
 
 /// Signed once and kept, because signing again gives other bytes.
 const RECORD: &[u8] = include_bytes!("record-0.bin");
-/// Opened by the same host with the secret `[9; 32]`.
+/// Opened by the same host with the secret `[9; 32]`, to beat every 30 s.
 const SESSION: &[u8] = include_bytes!("session-0.bin");
 const AUTHOR: &str = "22f82df09f1c26792f2da878c71a859147393f355020d6c8ae280209725c066a";
 const SEQ: u64 = 0x0102_0304_0506_0708;
@@ -33,7 +35,7 @@ fn a_session_in_format_0_can_still_be_read() {
     assert_eq!(session.version().seq(), SEQ);
     assert_eq!(session.kind(), Kind::Session);
     let anchor = "771a85829b2148c912880ee6edf2bcd62e6617b478524ef346b911ab1da83b45";
-    assert_eq!(hex(session.value()), anchor);
+    assert_eq!(hex(session.value()), format!("{anchor}{:08x}", 30_000));
 }
 
 #[test]
@@ -47,20 +49,21 @@ fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
     registry.merge(value);
     assert_eq!(hex(&registry.digest().encode()), value_only);
 
-    // Another signature gives the same version, so these beats fit it.
-    let (mut heart, _) = Heart::start(&WorkingKey::from_seed(&[7; 32]), SEQ, [9; 32]);
-    registry.merge(session);
+    let key = WorkingKey::from_seed(&[7; 32]);
+    let every = Duration::from_secs(30);
+    let mut heart = Heart::open(&key, &mut registry, every, SEQ, [9; 32]);
+    assert!(!registry.merge(session), "not the session that was kept");
 
     for _ in 0..3 {
-        registry.hear(&author, &heart.beat().unwrap());
+        heart.beat(&key, &mut registry, SEQ, [0; 32]);
     }
 
-    let sha256_of_anchor = "e20d4567e4b89b6193060bc4a87f994a119c968a446e96e5ffa40f1961240236";
-    let third_token = "9609b4b9cbf27924e26726af4fe8338eb1a73377b6e69c06c34f494cbf72ff4b";
+    let sha256_of_opening = "289d66b111e2014786bca7851935d5ebf868436ab701efadb08dc32f1335423f";
+    let third_link = "9609b4b9cbf27924e26726af4fe8338eb1a73377b6e69c06c34f494cbf72ff4b";
     assert_eq!(
         hex(&registry.digest().encode()),
         format!(
-            "{AUTHOR}{SEQ:016x}{sha256_of_up}{SEQ:016x}{sha256_of_anchor}{:04x}{third_token}",
+            "{AUTHOR}{SEQ:016x}{sha256_of_up}{SEQ:016x}{sha256_of_opening}{:04x}{third_link}",
             3
         )
     );

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     io::Write,
     net::SocketAddr,
@@ -20,13 +21,13 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, presets},
 };
-use rand::seq::IteratorRandom;
+use rand::seq::SliceRandom;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{Semaphore, watch},
+    sync::Semaphore,
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
@@ -48,9 +49,20 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// syncs reach the rest.
 const FANOUT: usize = 4;
 
-/// The least time between two rounds of passing on news. News that comes in
-/// meanwhile goes out together in the next one.
+/// How often this host looks for news. What came in since the last time goes
+/// out together.
 const NEWS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a host that stops may take to say so. Docker kills a container
+/// that takes 10 seconds.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How many quiet hosts to dial at the same moment. If many go quiet at once,
+/// dialing them all would make each too slow to answer in time.
+const MAX_CHECKS: usize = 32;
+
+/// How many hosts a line in the log names.
+const MAX_NAMED: usize = 10;
 
 /// How many hosts may be connecting to this one at the same moment. Members
 /// need only a few.
@@ -67,10 +79,9 @@ struct Daemon {
     endpoint: Endpoint,
     members: Members,
     registry: Mutex<Registry>,
-    /// This host's session, from its first beat until it leaves.
-    heart: Mutex<Option<Heart>>,
-    /// How much news this host has had, as last counted by the registry.
-    news: watch::Sender<u64>,
+    /// This host's session. Take this lock before the registry's.
+    heart: Mutex<Heart>,
+    checks: Semaphore,
     sync_every: Duration,
 }
 
@@ -105,6 +116,13 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
     let endpoint = bind(endpoint_key, member.address).await?;
     let socket = home.listen()?;
     println!("ready {id} {}", member.address);
+    let heart = Heart::open(
+        &working_key,
+        &mut registry,
+        sync_every,
+        now(),
+        rand::random(),
+    );
 
     let daemon = Arc::new(Daemon {
         home: Mutex::new(home),
@@ -112,18 +130,16 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
         endpoint,
         members,
         registry: Mutex::new(registry),
-        heart: Mutex::new(None),
-        news: watch::Sender::new(0),
+        heart: Mutex::new(heart),
+        checks: Semaphore::new(MAX_CHECKS),
         sync_every,
     });
     let mut tasks: JoinSet<()> = daemon
         .peers()
         .map(|&peer| daemon.clone().gossip(peer))
         .collect();
-    // Subscribing here, before the first beat, means that no news is missed.
-    let news = daemon.news.subscribe();
-    tasks.spawn(daemon.clone().pass_on_news(news));
     tasks.spawn(daemon.clone().keep_time());
+    tasks.spawn(daemon.clone().follow_news());
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
         never = daemon.serve_local(socket) => never,
@@ -131,7 +147,7 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         _ = terminate.recv() => Ok(()),
     };
-    // Once these have ended, nothing can open another session.
+    // Once these have ended, no beat can follow the farewell.
     tasks.shutdown().await;
 
     if result.is_ok() {
@@ -204,7 +220,6 @@ impl Daemon {
             lock(&self.registry).merge(record),
             "the band had a later record of this host than its own disk; publish again"
         );
-        self.note_news();
 
         Ok(seq)
     }
@@ -219,7 +234,7 @@ impl Daemon {
         loop {
             ticks.tick().await;
             self.beat();
-            let quiet = lock(&self.registry).tick();
+            let quiet = lock(&self.registry).tick(self.sync_every);
 
             for peer in quiet.iter().filter_map(|id| self.members.get(id)) {
                 tokio::spawn(self.clone().check(*peer));
@@ -227,119 +242,133 @@ impl Daemon {
         }
     }
 
-    /// Shows a sign of life, in a new session if there is no usable one.
     fn beat(&self) {
-        let id = self.id();
         let mut heart = lock(&self.heart);
-        let held = lock(&self.registry).session(&id);
-        let beat = heart
-            .as_mut()
-            .filter(|heart| held == Some(heart.session()))
-            .and_then(Heart::beat);
-
-        let beat = beat.or_else(|| {
-            if heart
-                .as_ref()
-                .is_some_and(|heart| held > Some(heart.session()))
-            {
-                log(format_args!(
-                    "the band had a later session of this host. If this keeps \
-                     happening, another daemon is running with the same keys"
-                ));
-            }
-
-            // The clock puts a new session above those of earlier runs, which
-            // this host no longer knows. If the clock is wrong, the band sends
-            // the greater one back, and the next beat goes above that.
-            let now = UNIX_EPOCH
-                .elapsed()
-                .map_or(0, |time| time.as_millis() as u64);
-            let number = held.map_or(now, |held| now.max(held.seq() + 1));
-            let (session, record) = Heart::start(&self.working_key, number, rand::random());
-            lock(&self.registry).merge(record);
-            heart.insert(session).beat()
-        });
-
         let mut registry = lock(&self.registry);
-
-        if let Some(beat) = beat {
-            registry.hear(&id, &beat);
-        }
-
-        registry.met(&id);
-        drop(registry);
-        self.note_news();
+        heart.beat(&self.working_key, &mut registry, now(), rand::random());
     }
 
     /// Dials a host that has gone quiet, to tell one that has died from one
     /// whose signs of life are only slow to get here.
     async fn check(self: Arc<Self>, peer: Member) {
-        // On a bad network a single ping can fail by chance.
-        if self.ping(&peer).await.is_ok() {
+        let _slot = self.checks.acquire().await;
+
+        // It may have shown up while others were dialed.
+        if !lock(&self.registry).is_quiet(&peer.id) {
             return;
         }
 
-        if let Err(e) = self.ping(&peer).await {
+        // On a bad network a single ping can fail by chance.
+        if self.ping(&peer).await.is_err() && self.ping(&peer).await.is_err() {
             lock(&self.registry).unanswered(&peer.id);
-            log(format_args!(
-                "{} is quiet and does not answer: {e:#}",
-                peer.id
-            ));
         }
     }
 
-    /// Wakes [`Self::pass_on_news`] if the registry has had news.
-    fn note_news(&self) {
-        let count = lock(&self.registry).news();
-        self.news.send_if_modified(|noted| {
-            let more = count > *noted;
-            *noted = count.max(*noted);
-            more
-        });
-    }
-
-    async fn pass_on_news(self: Arc<Self>, mut news: watch::Receiver<u64>) {
+    /// Acts on what syncs have brought in: logs who came and went, opens a new
+    /// session if the band had a later one, and passes on news.
+    async fn follow_news(self: Arc<Self>) {
         let mut rounds = interval(NEWS_INTERVAL);
         rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut seen = BTreeMap::new();
+        let mut untold = false;
 
-        while news.changed().await.is_ok() {
+        loop {
             rounds.tick().await;
-            self.spread(NEWS_INTERVAL).await;
+            self.log_changes(&mut seen);
+
+            if lock(&self.heart).is_superseded(&self.working_key, &lock(&self.registry)) {
+                log(format_args!(
+                    "the band had a later session of this host, so its clock \
+                     was wrong, now or before. If this keeps happening, another \
+                     daemon is running with the same keys"
+                ));
+                self.beat();
+            }
+
+            if lock(&self.registry).take_news() || untold {
+                untold = !self.spread_news().await;
+            }
         }
     }
 
-    /// Syncs with a few random peers at once. Returns when all are done or
-    /// `patience` runs out, and lets any that are still going finish.
-    async fn spread(self: &Arc<Self>, patience: Duration) {
-        let up: Vec<HostId> = lock(&self.registry)
-            .iter()
-            .filter(|(_, liveness, _)| matches!(liveness, Liveness::Alive | Liveness::Unknown))
-            .map(|(id, ..)| *id)
-            .collect();
-        let up = up.iter().filter(|id| **id != self.id());
-        let peers = up.filter_map(|id| self.members.get(id)).copied();
-        let mut syncs: JoinSet<_> = peers
-            .sample(&mut rand::rng(), FANOUT)
-            .into_iter()
-            .map(|peer| {
-                let daemon = self.clone();
-                // If this fails, the regular sync with the same peer logs why.
-                async move { drop(daemon.sync(&peer).await) }
-            })
-            .collect();
-        let finish = async { while syncs.join_next().await.is_some() {} };
-        drop(timeout(patience, finish).await);
+    /// Logs each verdict that is not as `seen`. Hosts often come and go
+    /// together, so those that did share a line.
+    fn log_changes(&self, seen: &mut BTreeMap<HostId, Liveness>) {
+        let mut changed: BTreeMap<Liveness, Vec<HostId>> = BTreeMap::new();
+
+        for id in self.peers().map(|peer| peer.id) {
+            let now = lock(&self.registry).liveness(&id);
+
+            if seen.insert(id, now).unwrap_or_default() != now {
+                changed.entry(now).or_default().push(id);
+            }
+        }
+
+        for (liveness, ids) in changed {
+            let named: Vec<_> = ids.iter().take(MAX_NAMED).map(HostId::to_string).collect();
+            let more = match ids.len() - named.len() {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            log(format_args!("now {liveness}: {}{more}", named.join(" ")));
+        }
+    }
+
+    /// Returns whether this host's news is on its way: at least one peer has
+    /// it, or there is none to tell.
+    async fn spread_news(self: &Arc<Self>) -> bool {
+        let mut syncs = self.sync_with_some();
+        let mut told = syncs.is_empty();
+
+        while !told && let Some(synced) = syncs.join_next().await {
+            told = synced.unwrap_or(false);
+        }
+
         syncs.detach_all();
+        told
+    }
+
+    /// Starts syncs with a few random peers at once, those known to be up
+    /// first. Each returns whether it succeeded.
+    fn sync_with_some(self: &Arc<Self>) -> JoinSet<bool> {
+        let mut peers: Vec<_> = self
+            .peers()
+            .map(|peer| (lock(&self.registry).liveness(&peer.id), *peer))
+            .filter(|(liveness, _)| matches!(liveness, Liveness::Alive | Liveness::Unknown))
+            .collect();
+        peers.shuffle(&mut rand::rng());
+        peers.sort_by_key(|(liveness, _)| *liveness != Liveness::Alive);
+
+        peers
+            .into_iter()
+            .take(FANOUT)
+            .map(|(_, peer)| {
+                let daemon = self.clone();
+                async move { daemon.sync(&peer).await.is_ok() }
+            })
+            .collect()
     }
 
     /// Tells the band that this host is going, so that nobody waits for it.
     async fn leave(self: &Arc<Self>) {
-        let Some(heart) = lock(&self.heart).take() else {
-            return;
+        lock(&self.heart).leave(
+            &self.working_key,
+            &mut lock(&self.registry),
+            now(),
+            rand::random(),
+        );
+        let mut syncs = self.sync_with_some();
+        let mut told = syncs.is_empty();
+        let finish = async {
+            while let Some(synced) = syncs.join_next().await {
+                told |= synced.unwrap_or(false);
+            }
         };
+        drop(timeout(LEAVE_TIMEOUT, finish).await);
 
-        lock(&self.registry).hear(&self.id(), &heart.stop());
-        self.spread(REPLY_TIMEOUT).await;
+        if !told {
+            log(format_args!("leaving, but could not tell any other host"));
+        }
     }
 
     /// Syncs with `peer` regularly, for as long as the daemon runs. Each peer
@@ -370,17 +399,14 @@ impl Daemon {
 
     async fn sync(&self, member: &Member) -> Result<()> {
         let (connection, mut send, mut receive) = self.dial(member, sync::ALPN).await?;
-        let result = in_time("syncing", EXCHANGE_TIMEOUT, async {
-            exchange(&self.registry, &mut send, &mut receive).await?;
+        in_time("syncing", EXCHANGE_TIMEOUT, async {
+            exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
             // The other end finishes its stream only after it has everything,
             // so hanging up before then could discard records still in flight.
             receive.read_to_end(0).await?;
             Ok(())
         })
-        .await;
-        // Even a sync that broke off may have brought some.
-        self.note_news();
-        result?;
+        .await?;
         connection.close(0u32.into(), b"done");
         Ok(())
     }
@@ -401,6 +427,7 @@ impl Daemon {
         })
         .await?;
         let took = start.elapsed();
+        lock(&self.registry).answered(&member.id);
         connection.close(0u32.into(), b"done");
         Ok(took)
     }
@@ -413,14 +440,12 @@ impl Daemon {
         let address = EndpointAddr::new(member.endpoint_id).with_ip_addr(member.address);
         let what = format!("connecting to {}", member.address);
 
-        let opened = in_time(&what, REPLY_TIMEOUT, async {
+        in_time(&what, REPLY_TIMEOUT, async {
             let connection = self.endpoint.connect(address, alpn).await?;
             let (send, receive) = connection.open_bi().await?;
             Ok((connection, send, receive))
         })
-        .await?;
-        lock(&self.registry).met(&member.id);
-        Ok(opened)
+        .await
     }
 
     async fn serve_members(self: &Arc<Self>) {
@@ -481,21 +506,19 @@ impl Daemon {
             bail!("refused endpoint {endpoint_id}: not a member");
         };
 
-        lock(&self.registry).met(&member.id);
-        let result = in_time("serving it", EXCHANGE_TIMEOUT, async {
+        in_time("serving it", EXCHANGE_TIMEOUT, async {
             let (mut send, mut receive) = connection.accept_bi().await?;
 
             if connection.alpn() == sync::ALPN {
-                exchange(&self.registry, &mut send, &mut receive).await?;
+                exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
             } else {
                 pong(&mut send, &mut receive).await?;
             }
 
             Ok(send.finish()?)
         })
-        .await;
-        self.note_news();
-        result.with_context(|| format!("member {}", member.id))?;
+        .await
+        .with_context(|| format!("member {}", member.id))?;
         // Dropping the connection discards whatever is still in flight, so
         // wait for the caller to hang up. It gives up within this time itself.
         drop(timeout(EXCHANGE_TIMEOUT, connection.closed()).await);
@@ -559,15 +582,21 @@ impl Daemon {
     /// One line for each member. Values are escaped, so that no host can forge
     /// another's line.
     fn records(&self) -> String {
-        lock(&self.registry)
+        let registry = lock(&self.registry);
+
+        registry
             .iter()
-            .map(|(id, liveness, record)| match record {
-                Some(record) => format!(
-                    "{id} {liveness} {} {}\n",
-                    record.version().seq(),
-                    record.value().escape_ascii()
-                ),
-                None => format!("{id} {liveness} -\n"),
+            .map(|(id, record)| {
+                let liveness = registry.liveness(id);
+
+                match record {
+                    Some(record) => format!(
+                        "{id} {liveness} {} {}\n",
+                        record.version().seq(),
+                        record.value().escape_ascii()
+                    ),
+                    None => format!("{id} {liveness} -\n"),
+                }
             })
             .collect()
     }
@@ -607,6 +636,14 @@ impl Daemon {
         ensure!(answered == members, "{tally}");
         Ok(tally)
     }
+}
+
+/// Milliseconds since 1970, or 0 if the clock is set before that. Only a hint:
+/// nothing goes wrong for long if the clock is off.
+fn now() -> u64 {
+    UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |time| time.as_millis() as u64)
 }
 
 async fn in_time<T>(

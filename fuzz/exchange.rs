@@ -4,7 +4,10 @@
 //! genuine records and heartbeats, and never go back.
 #![no_main]
 
-use std::sync::{LazyLock, Mutex};
+use std::{
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use arbitrary::Arbitrary;
 use band::sync::{exchange, lock};
@@ -19,8 +22,8 @@ struct Genuine {
     /// Two values and two sessions of each of the first two hosts, which are
     /// members, and of the third, which is not.
     records: Vec<Record>,
-    /// Encoded digests of a host that has heard one host's heartbeats, taken
-    /// after each. Every heartbeat ever sent is in one of them.
+    /// Encoded digests of each host, taken after each of its heartbeats. Every
+    /// heartbeat ever sent is in one of them.
     digests: Vec<Vec<u8>>,
 }
 
@@ -30,19 +33,20 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
     for key in &*KEYS {
         for seq in [1, 2] {
             records.push(key.sign(seq, b"value").expect("a short value"));
-            let (mut heart, session) = Heart::start(key, seq, [seq as u8; 32]);
-            let mut listener = Registry::new([key.id()]);
-            listener.merge(session.clone());
-            records.push(session);
-            digests.push(listener.digest().encode());
+            let mut host = Registry::new([key.id()]);
+            let every = Duration::from_secs(1);
+            let mut heart = Heart::open(key, &mut host, every, seq, [seq as u8; 32]);
+            let nothing = Digest::decode(&[]).expect("an empty digest");
+            records.extend(host.missing_from(&nothing));
+            digests.push(host.digest().encode());
 
             for _ in 0..5 {
-                listener.hear(&key.id(), &heart.beat().expect("a long session"));
-                digests.push(listener.digest().encode());
+                heart.beat(key, &mut host, seq, [0; 32]);
+                digests.push(host.digest().encode());
             }
 
-            listener.hear(&key.id(), &heart.stop());
-            digests.push(listener.digest().encode());
+            heart.leave(key, &mut host, seq, [0; 32]);
+            digests.push(host.digest().encode());
         }
     }
 
@@ -50,7 +54,7 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
 });
 
 /// The last part of a digest's entry: a session's version, and the count and
-/// token of a heartbeat.
+/// link of a heartbeat.
 const HEARTBEAT_LEN: usize = 40 + 2 + 32;
 
 #[derive(Arbitrary, Debug)]
@@ -72,6 +76,12 @@ fn pick<T>(from: &[T], which: u8) -> &T {
     &from[usize::from(which) % from.len()]
 }
 
+fn hear(registry: &mut Registry, digest: &Digest) {
+    for (id, heartbeat) in digest.heartbeats() {
+        registry.hear(id, heartbeat);
+    }
+}
+
 fn damage(bytes: &[u8], at: u16, xor: u8) -> Vec<u8> {
     let mut bytes = bytes.to_vec();
     let at = usize::from(at) % bytes.len();
@@ -90,7 +100,7 @@ fuzz_target!(|input: Input| {
     for which in input.held.into_iter().flatten() {
         registry.merge(pick(records, which).clone());
         let digest = Digest::decode(pick(digests, which)).expect("a genuine digest");
-        registry.hear_all(&digest);
+        hear(&mut registry, &digest);
     }
     let before = registry.clone();
 
@@ -114,15 +124,20 @@ fuzz_target!(|input: Input| {
         .build()
         .expect("a runtime starts");
     // Any outcome is fine, as long as there is one.
-    let _outcome = runtime.block_on(exchange(&registry, tokio::io::sink(), &sent[..]));
+    let peer = KEYS[1].id();
+    let _outcome = runtime.block_on(exchange(&registry, &peer, tokio::io::sink(), &sent[..]));
 
     let after = lock(&registry);
     assert!(before.missing_from(&after.digest()).is_empty(), "went back");
+    let mut again = after.clone();
+    hear(&mut again, &before.digest());
+    assert_eq!(again.digest(), after.digest(), "went back to an old beat");
+    let stranger = KEYS[2].id();
     assert!(
-        after.get(&KEYS[2].id()).is_none(),
+        after.get(&stranger).is_none() && after.heartbeat(&stranger).is_none(),
         "took a stranger's record"
     );
-    for record in after.iter().filter_map(|(.., record)| record) {
+    for record in after.iter().filter_map(|(_, record)| record) {
         assert!(
             records
                 .iter()

@@ -14,6 +14,15 @@ use tempfile::TempDir;
 /// So long that no test sees a regular sync or a second beat.
 const NEVER: &str = "3600";
 
+/// News reaches nearly every host at once. One in a hundred times it misses
+/// one of a band as small as this, which the regular sync would make up for.
+fn eventually_all_but_one(what: &str, hosts: &[Host], holds: impl Fn(&Host) -> bool) {
+    eventually(what, || {
+        let count = hosts.iter().filter(|host| holds(host)).count();
+        (count + 1 >= hosts.len()).then_some(())
+    });
+}
+
 #[test]
 fn news_does_not_wait_for_the_regular_sync() {
     let dir = TempDir::new().unwrap();
@@ -23,27 +32,28 @@ fn news_does_not_wait_for_the_regular_sync() {
         .each_ref()
         .map(|host| Some(Running::start(&mut host.daemon_every(NEVER, &members))));
 
-    hosts[0].publish("hear, hear");
-
-    for host in &hosts {
-        host.eventually_knows(&hosts[0], "1 hear, hear");
-    }
+    let [first, others @ ..] = &hosts;
+    first.publish("hear, hear");
+    eventually_all_but_one("the value spreads", others, |host| {
+        host.record_of(first) == "1 hear, hear"
+    });
 
     // A host that leaves says so, and one that returns does too.
     running[0].take().unwrap().stops();
+    eventually_all_but_one("the farewell spreads", others, |host| {
+        host.liveness_of(first) == "left"
+    });
+    others[0].publish("missed it");
+    eventually_all_but_one("the other value spreads", others, |host| {
+        host.record_of(&others[0]) == "1 missed it"
+    });
 
-    for host in &hosts[1..] {
-        host.eventually_sees(&hosts[0], "left");
-    }
-
-    let _back = Running::start(&mut hosts[0].daemon_every(NEVER, &members));
-
-    for host in &hosts {
-        host.eventually_sees(&hosts[0], "alive");
-    }
-
-    // It also catches up at once.
-    hosts[0].eventually_knows(&hosts[0], "1 hear, hear");
+    let _back = Running::start(&mut first.daemon_every(NEVER, &members));
+    eventually_all_but_one("the return spreads", others, |host| {
+        host.liveness_of(first) == "alive"
+    });
+    // It catches up at once too.
+    first.eventually_knows(&others[0], "1 missed it");
 }
 
 #[test]
@@ -72,15 +82,15 @@ fn a_host_that_dies_is_found_out_and_welcomed_back() {
     }
 }
 
-/// The first host ticks fast, and because most of its band is down it syncs
-/// with the second too rarely to see it in time. The second hardly ever beats.
-/// Only by dialing can the first tell that it is up.
+/// Most of this band is down, so the two hosts that are up sync with each other
+/// too rarely to see the other's beats in time. Only by dialing can one tell
+/// that the other is up.
 #[test]
 fn a_quiet_host_that_answers_is_not_called_silent() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 20] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
-    let _quiet = Running::start(&mut hosts[1].daemon_every(NEVER, &members));
+    let _quiet = Running::start(&mut hosts[1].daemon_every("0.2", &members));
     let _observer = Running::start(&mut hosts[0].daemon_every("0.2", &members));
     hosts[0].eventually_sees(&hosts[1], "alive");
     hosts[0].eventually_sees(&hosts[2], "silent");

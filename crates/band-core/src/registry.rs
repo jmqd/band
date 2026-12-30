@@ -21,7 +21,8 @@
 //!   registry, which holds only the host's own value record.
 //! - Merging is idempotent, commutative and associative. Records may therefore
 //!   be lost, repeated, delayed or reordered, and hosts that have received the
-//!   same records still hold the same registry.
+//!   same ones still hold the same ones. Only the guess at who is up depends
+//!   on when things arrived.
 //! - After a complete sync, both hosts hold the greater record of the two for
 //!   every author and kind, and the later heartbeat.
 //! - A session never touches a value record, so a host that restarts cannot
@@ -31,32 +32,51 @@
 //! members, that signatures hold and that nobody can invert a hash. The model
 //! takes those for granted.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use thiserror::Error;
 
 use crate::{
-    liveness::{Heartbeat, Liveness, Token, Watch},
+    liveness::{Detector, Heartbeat, Link, Liveness, Opening, QUIET_LIMIT},
     record::{HostId, Kind, Record, Version},
 };
 
 #[derive(Clone, Debug)]
 pub struct Registry {
     members: BTreeMap<HostId, Member>,
-    news: u64,
+    news: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Member {
     value: Option<Record>,
     session: Option<Session>,
-    watch: Watch,
+    detector: Detector,
 }
 
 #[derive(Clone, Debug)]
 struct Session {
     record: Record,
     latest: Heartbeat,
+    /// How often the host means to beat, in milliseconds.
+    every: u32,
+}
+
+impl Session {
+    fn open(record: Record) -> Self {
+        let Opening { anchor, every } = Opening::of(&record);
+        let latest = Heartbeat {
+            session: record.version(),
+            count: 0,
+            link: anchor,
+        };
+
+        Self {
+            record,
+            latest,
+            every,
+        }
+    }
 }
 
 impl Member {
@@ -70,26 +90,27 @@ impl Member {
     fn liveness(&self) -> Liveness {
         match &self.session {
             Some(session) if session.latest.is_farewell() => Liveness::Left,
-            _ => self.watch.verdict(),
+            _ => self.detector.verdict(),
         }
+    }
+
+    /// How many ticks of `every` milliseconds this member may be quiet for.
+    /// One that beats more slowly than that gets longer.
+    fn quiet_limit(&self, every: u64) -> u64 {
+        let theirs = self.session.as_ref().map_or(0, |session| session.every);
+        QUIET_LIMIT * u64::from(theirs).div_ceil(every).max(1)
     }
 }
 
 impl Registry {
     /// Starts with every member known and nothing heard from any of them.
     pub fn new(members: impl IntoIterator<Item = HostId>) -> Self {
-        let unheard = Member {
-            value: None,
-            session: None,
-            watch: Watch::new(),
-        };
-
         Self {
             members: members
                 .into_iter()
-                .map(|id| (id, unheard.clone()))
+                .map(|id| (id, Member::default()))
                 .collect(),
-            news: 0,
+            news: false,
         }
     }
 
@@ -103,31 +124,29 @@ impl Registry {
         match record.kind() {
             Kind::Value => {
                 let kept = keep_greater(&mut member.value, record);
-                self.news += u64::from(kept);
+                self.news |= kept;
                 kept
             }
             Kind::Session => {
                 let held = member.held().session();
 
-                if !is_news(&record, held) {
+                if !is_newer(&record, held) {
                     return false;
                 }
 
                 // A host known to be up has only renewed its session, and
                 // that can wait for the next regular sync.
-                self.news += u64::from(member.liveness() != Liveness::Alive);
+                self.news |= member.liveness() != Liveness::Alive;
 
                 // A first session may be long over. One that replaces another
                 // shows that the host was up since.
                 if held.is_some() {
-                    member.watch.alive();
+                    member.detector.alive();
+                } else {
+                    member.detector.hint();
                 }
 
-                member.session = Some(Session {
-                    latest: Heartbeat::anchor(&record),
-                    record,
-                });
-
+                member.session = Some(Session::open(record));
                 true
             }
         }
@@ -148,46 +167,44 @@ impl Registry {
             return;
         }
 
-        // The first token heard only says how far the session had come, and
+        // The first link heard only says how far the session had come, and
         // the host may have died since. A later one shows that it went on.
         if session.latest.count > 0 {
-            member.watch.alive();
+            member.detector.alive();
+        } else {
+            member.detector.hint();
         }
 
-        self.news += u64::from(heartbeat.is_farewell());
+        self.news |= heartbeat.is_farewell();
         session.latest = *heartbeat;
     }
 
-    /// Takes in every sign of life in another host's digest.
-    pub fn hear_all(&mut self, digest: &Digest) {
-        for (id, held) in &digest.0 {
-            if let Some(heartbeat) = &held.heartbeat {
-                self.hear(id, heartbeat);
-            }
-        }
-    }
-
-    /// Notes that `id` has just been at the other end of a connection.
-    pub fn met(&mut self, id: &HostId) {
+    /// Notes that `id` has just answered this host, or been answered by it.
+    /// Take in what it said first: a session that arrives from a host already
+    /// known to be up is not news.
+    pub fn answered(&mut self, id: &HostId) {
         if let Some(member) = self.members.get_mut(id) {
-            member.watch.alive();
+            member.detector.alive();
         }
     }
 
     /// Notes that `id` did not answer when dialed.
     pub fn unanswered(&mut self, id: &HostId) {
         if let Some(member) = self.members.get_mut(id) {
-            member.watch.unanswered();
+            member.detector.unanswered();
         }
     }
 
-    /// Lets one tick pass, and returns the members that have now been quiet
-    /// for long enough to dial.
-    pub fn tick(&mut self) -> Vec<HostId> {
+    /// Lets one of this host's ticks pass, which are `every` apart. Returns
+    /// the members that have now been quiet for long enough to dial.
+    pub fn tick(&mut self, every: Duration) -> Vec<HostId> {
+        let every = u64::try_from(every.as_millis()).unwrap_or(u64::MAX).max(1);
         let mut quiet = vec![];
 
         for (id, member) in &mut self.members {
-            if member.watch.tick() && member.liveness() != Liveness::Left {
+            let limit = member.quiet_limit(every);
+
+            if member.detector.tick(limit) && member.liveness() != Liveness::Left {
                 quiet.push(*id);
             }
         }
@@ -195,10 +212,17 @@ impl Registry {
         quiet
     }
 
-    /// Counts what other hosts should hear of at once: new values, and hosts
-    /// that come or go. It only ever grows.
-    pub fn news(&self) -> u64 {
-        self.news
+    /// Whether `id` has shown no sign of life since [`Self::tick`] returned it.
+    pub fn is_quiet(&self, id: &HostId) -> bool {
+        self.members
+            .get(id)
+            .is_some_and(|member| member.detector.is_due())
+    }
+
+    /// Returns whether anything has come in since the last call that other
+    /// hosts should hear of at once: a new value, or a host that comes or goes.
+    pub fn take_news(&mut self) -> bool {
+        std::mem::take(&mut self.news)
     }
 
     /// The sequence number for the next value that `id` publishes.
@@ -212,16 +236,23 @@ impl Registry {
         self.members.get(id)?.value.as_ref()
     }
 
-    /// Returns the version of the session held for `id`, if there is one.
-    pub fn session(&self, id: &HostId) -> Option<Version> {
-        self.members.get(id)?.held().session()
+    /// Returns the latest sign of life held for `id`, if it has a session.
+    pub fn heartbeat(&self, id: &HostId) -> Option<Heartbeat> {
+        self.members.get(id)?.held().heartbeat
+    }
+
+    /// What this host makes of `id`, which is unknown if it is not a member.
+    pub fn liveness(&self, id: &HostId) -> Liveness {
+        self.members
+            .get(id)
+            .map_or(Liveness::Unknown, Member::liveness)
     }
 
     /// Every member in order of ID, with its value record if one has arrived.
-    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Liveness, Option<&Record>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Option<&Record>)> {
         self.members
             .iter()
-            .map(|(id, member)| (id, member.liveness(), member.value.as_ref()))
+            .map(|(id, member)| (id, member.value.as_ref()))
     }
 
     pub fn digest(&self) -> Digest {
@@ -229,20 +260,20 @@ impl Registry {
             self.members
                 .iter()
                 .map(|(id, member)| (*id, member.held()))
-                .filter(|(_, held)| *held != Held::NOTHING)
+                .filter(|(_, held)| *held != Held::default())
                 .collect(),
         )
     }
 
-    /// Returns the records that are news to the host that sent `digest`.
+    /// Returns the records that the host that sent `digest` lacks.
     pub fn missing_from(&self, digest: &Digest) -> Vec<Record> {
         let mut missing = vec![];
 
         for (id, member) in &self.members {
-            let held = digest.0.get(id).copied().unwrap_or(Held::NOTHING);
+            let held = digest.0.get(id).copied().unwrap_or_default();
             let session = member.session.as_ref().map(|session| &session.record);
-            missing.extend(member.value.iter().filter(|r| is_news(r, held.value)));
-            missing.extend(session.filter(|r| is_news(r, held.session())));
+            missing.extend(member.value.iter().filter(|r| is_newer(r, held.value)));
+            missing.extend(session.filter(|r| is_newer(r, held.session())));
         }
 
         missing.into_iter().cloned().collect()
@@ -251,18 +282,18 @@ impl Registry {
 
 /// Whether a host that holds `held` for the author and kind of `record` would
 /// replace it. Both the sender and the receiver of a sync decide by this.
-fn is_news(record: &Record, held: Option<Version>) -> bool {
+fn is_newer(record: &Record, held: Option<Version>) -> bool {
     Some(record.version()) > held
 }
 
 fn keep_greater(held: &mut Option<Record>, record: Record) -> bool {
-    let news = is_news(&record, held.as_ref().map(Record::version));
+    let newer = is_newer(&record, held.as_ref().map(Record::version));
 
-    if news {
+    if newer {
         *held = Some(record);
     }
 
-    news
+    newer
 }
 
 /// The versions one host holds, by author: enough for another host to work
@@ -271,18 +302,13 @@ fn keep_greater(held: &mut Option<Record>, record: Record) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Digest(BTreeMap<HostId, Held>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Held {
     value: Option<Version>,
     heartbeat: Option<Heartbeat>,
 }
 
 impl Held {
-    const NOTHING: Self = Self {
-        value: None,
-        heartbeat: None,
-    };
-
     fn session(&self) -> Option<Version> {
         self.heartbeat.map(|heartbeat| heartbeat.session)
     }
@@ -296,14 +322,21 @@ pub struct DigestError;
 const VERSION_LEN: usize = 8 + 32;
 
 /// An author, the version of its value, that of its session, and the count and
-/// token of its latest heartbeat. Zeros stand for what is not held: no value
-/// is known whose hash is zero.
-const ENTRY_LEN: usize = HostId::LEN + 2 * VERSION_LEN + 2 + Token::LEN;
+/// link of its latest heartbeat. Zeros stand for what is not held: no value is
+/// known whose hash is zero.
+const ENTRY_LEN: usize = HostId::LEN + 2 * VERSION_LEN + 2 + Link::LEN;
 
 impl Digest {
     /// The length of the digest of a band of `members` hosts, at most.
     pub const fn max_len(members: usize) -> usize {
         members * ENTRY_LEN
+    }
+
+    /// The latest sign of life that its sender holds of each host.
+    pub fn heartbeats(&self) -> impl Iterator<Item = (&HostId, &Heartbeat)> {
+        self.0
+            .iter()
+            .filter_map(|(id, held)| Some((id, held.heartbeat.as_ref()?)))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -325,12 +358,12 @@ impl Digest {
 fn encode_entry((author, held): (&HostId, &Held)) -> [u8; ENTRY_LEN] {
     let value = encode_version(held.value);
     let session = encode_version(held.session());
-    let (count, token) = held
+    let (count, link) = held
         .heartbeat
-        .map_or(([0; 2], [0; Token::LEN]), |heartbeat| {
-            (heartbeat.count.to_be_bytes(), *heartbeat.token.as_bytes())
+        .map_or(([0; 2], [0; Link::LEN]), |heartbeat| {
+            (heartbeat.count.to_be_bytes(), *heartbeat.link.as_bytes())
         });
-    let fields: [&[u8]; 5] = [author.as_bytes(), &value, &session, &count, &token];
+    let fields: [&[u8]; 5] = [author.as_bytes(), &value, &session, &count, &link];
 
     let mut entry = [0; ENTRY_LEN];
     let mut rest = &mut entry[..];
@@ -349,11 +382,11 @@ fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Held) {
     let (author, rest) = entry.split_first_chunk().expect(FITS);
     let (value, rest) = rest.split_first_chunk().expect(FITS);
     let (session, rest) = rest.split_first_chunk().expect(FITS);
-    let (count, token) = rest.split_first_chunk().expect(FITS);
+    let (count, link) = rest.split_first_chunk().expect(FITS);
     let heartbeat = decode_version(session).map(|session| Heartbeat {
         session,
         count: u16::from_be_bytes(*count),
-        token: Token::from_bytes(token.try_into().expect(FITS)),
+        link: Link::from_bytes(link.try_into().expect(FITS)),
     });
 
     let held = Held {
@@ -429,8 +462,8 @@ mod proofs {
     fn a_greater_number_wins_whatever_the_values() {
         let (a, b) = (record(), record());
         kani::assume(a.version().seq > b.version().seq);
-        assert!(is_news(&a, Some(b.version())));
-        assert!(!is_news(&b, Some(a.version())));
+        assert!(is_newer(&a, Some(b.version())));
+        assert!(!is_newer(&b, Some(a.version())));
     }
 
     /// A digest is only entries, so one of any length survives too.
@@ -448,7 +481,7 @@ mod proofs {
             heartbeat: kani::any::<bool>().then(|| Heartbeat {
                 session: held_version(),
                 count: kani::any(),
-                token: Token::from_bytes(kani::any()),
+                link: Link::from_bytes(kani::any()),
             }),
         };
         let author = HostId::from_bytes(kani::any());

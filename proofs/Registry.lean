@@ -13,7 +13,8 @@ The model assumes what the code gets from elsewhere:
   some host published, though it may receive them late, twice, out of order, or
   not at all.
 * Nobody can invert a hash. A host can therefore receive only heartbeats that
-  the host they speak of has sent.
+  the host they speak of has sent, if links do not collide either:
+  `accepted_link_is_genuine`.
 * Admitted hosts follow the protocol, and their disks survive a crash.
 
 The hash of a value may collide. The theorems speak of versions, and the last
@@ -597,32 +598,66 @@ theorem Registry.same_record {f g : Registry Host Value} (ff : f.Filed) (fg : g.
 
 What one host holds of another's session. `none` means no session yet. -/
 
-/-- A session, and how many of its tokens have been revealed. The count stands
-for the token, because nobody else can make one that was not revealed. The last
-count is the farewell. -/
-structure Pulse where
+/-- A session, and how many of its links have been revealed. The count stands
+for the link, as `accepted_link_is_genuine` allows. The last count is the
+farewell. -/
+structure Heartbeat where
   session : Version
   count : Nat
 deriving DecidableEq
 
 /-- `q` is later than what is held: from a greater session, or further on in the
 same one. -/
-def Later (held : Option Pulse) (q : Pulse) : Prop :=
+def Later (held : Option Heartbeat) (q : Heartbeat) : Prop :=
   match held with
   | none => True
   | some p => Less (some p.session) (some q.session) ∨ (p.session = q.session ∧ p.count < q.count)
 
 /-- Takes in a session record, as `Registry::merge` does. -/
-def takeSession (held : Option Pulse) (v : Version) : Option Pulse :=
-  if Less (held.map Pulse.session) (some v) then some ⟨v, 0⟩ else held
+def takeSession (held : Option Heartbeat) (v : Version) : Option Heartbeat :=
+  if Less (held.map Heartbeat.session) (some v) then some ⟨v, 0⟩ else held
 
 /-- Takes in a heartbeat, as `Registry::hear` does. -/
-def hear (held : Option Pulse) (q : Pulse) : Option Pulse :=
+def hear (held : Option Heartbeat) (q : Heartbeat) : Option Heartbeat :=
   match held with
   | none => none
   | some p => if p.session = q.session ∧ p.count < q.count then some q else some p
 
-theorem Later.trans {held : Option Pulse} {q r : Pulse} (hq : Later held q)
+section Chain
+variable {Link : Type} (previous : Link → Link)
+
+/-- The link revealed `n` beats before `l`, which takes `n` hashes to find. -/
+def back : Nat → Link → Link
+  | 0, l => l
+  | n + 1, l => previous (back n l)
+
+theorem back_add (m n : Nat) (l : Link) :
+    back previous (m + n) l = back previous m (back previous n l) := by
+  induction m with
+  | zero => simp [back]
+  | succ m ih => rw [Nat.succ_add]; simp only [back, ih]
+
+theorem back_injective (injective : ∀ a b, previous a = previous b → a = b) (n : Nat) {a b : Link}
+    (same : back previous n a = back previous n b) : a = b := by
+  induction n with
+  | zero => exact same
+  | succ n ih => exact ih (injective _ _ same)
+
+/-- **An accepted link is the real one.** The link with count `n` is
+`back (len - n) secret`. If a host holds the real link with count `held`, and
+hashing `link` leads back to that, as `Heartbeat::follows` checks, then `link`
+is the one that the session has at `count`, unless hashes collide. -/
+theorem accepted_link_is_genuine (injective : ∀ a b, previous a = previous b → a = b)
+    {secret link : Link} {len held count : Nat} (later : held ≤ count) (fits : count ≤ len)
+    (accepted : back previous (count - held) link = back previous (len - held) secret) :
+    link = back previous (len - count) secret := by
+  have split : len - held = (count - held) + (len - count) := by omega
+  rw [split, back_add] at accepted
+  exact back_injective previous injective _ accepted
+
+end Chain
+
+theorem Later.trans {held : Option Heartbeat} {q r : Heartbeat} (hq : Later held q)
     (qr : Later (some q) r) : Later held r := by
   cases held with
   | none => trivial
@@ -631,10 +666,10 @@ theorem Later.trans {held : Option Pulse} {q r : Pulse} (hq : Later held q)
     simp [Later, Less] at *
     omega
 
-theorem Later.irrefl (q : Pulse) : ¬ Later (some q) q := by simp [Later, Less]
+theorem Later.irrefl (q : Heartbeat) : ¬ Later (some q) q := by simp [Later, Less]
 
 /-- What is held changes only to something later, so it never goes back. -/
-theorem takeSession_later {held : Option Pulse} {v : Version}
+theorem takeSession_later {held : Option Heartbeat} {v : Version}
     (changed : takeSession held v ≠ held) :
     takeSession held v = some ⟨v, 0⟩ ∧ Later held ⟨v, 0⟩ := by
   unfold takeSession at *
@@ -646,7 +681,7 @@ theorem takeSession_later {held : Option Pulse} {v : Version}
     | some p => exact .inl less
   · exact absurd rfl changed
 
-theorem hear_later {held : Option Pulse} {q : Pulse} (changed : hear held q ≠ held) :
+theorem hear_later {held : Option Heartbeat} {q : Heartbeat} (changed : hear held q ≠ held) :
     hear held q = some q ∧ Later held q := by
   cases held with
   | none => exact absurd rfl changed
@@ -658,8 +693,8 @@ theorem hear_later {held : Option Pulse} {q : Pulse} (changed : hear held q ≠ 
 /-- **A complete sync loses no heartbeat.** By `sync_complete`, a host ends up
 with at least the other's session. Once it has then heard the other's
 heartbeat, that is not later than what it holds. -/
-theorem hear_takes {held : Option Pulse} {q : Pulse}
-    (session : AtMost (some q.session) (held.map Pulse.session)) :
+theorem hear_takes {held : Option Heartbeat} {q : Heartbeat}
+    (session : AtMost (some q.session) (held.map Heartbeat.session)) :
     ∃ p, hear held q = some p ∧ ¬ Later (some p) q := by
   cases held with
   | none => simp [AtMost, Less] at session
@@ -673,12 +708,12 @@ theorem hear_takes {held : Option Pulse} {q : Pulse}
 
 /-- A host that held `before` has since taken in `n` signs of life, each later
 than the one before it, out of all those `sent`. -/
-inductive Took (sent : List Pulse) (before : Option Pulse) : Nat → Option Pulse → Prop
+inductive Took (sent : List Heartbeat) (before : Option Heartbeat) : Nat → Option Heartbeat → Prop
   | none : Took sent before 0 before
   | one {n held q} : Took sent before n held → q ∈ sent → Later held q →
       Took sent before (n + 1) (some q)
 
-theorem length_le_of_distinct {xs ys : List Pulse} (distinct : xs.Nodup)
+theorem length_le_of_distinct {xs ys : List Heartbeat} (distinct : xs.Nodup)
     (sub : ∀ x, x ∈ xs → x ∈ ys) : xs.length ≤ ys.length := by
   induction xs generalizing ys with
   | nil => simp
@@ -696,9 +731,9 @@ theorem length_le_of_distinct {xs ys : List Pulse} (distinct : xs.Nodup)
 however they are delayed, repeated or reordered, no host takes in more than
 that many. After the last one, only an answer to a dial can make it look
 alive. -/
-theorem Took.bounded {sent : List Pulse} {before held : Option Pulse} {n : Nat}
+theorem Took.bounded {sent : List Heartbeat} {before held : Option Heartbeat} {n : Nat}
     (took : Took sent before n held) : n ≤ sent.length := by
-  suffices h : ∃ xs : List Pulse, xs.length = n ∧ xs.Nodup ∧
+  suffices h : ∃ xs : List Heartbeat, xs.length = n ∧ xs.Nodup ∧
       ∀ x, x ∈ xs → x ∈ sent ∧ ¬ Later held x by
     obtain ⟨xs, rfl, distinct, all⟩ := h
     exact length_le_of_distinct distinct fun x hx => (all x hx).1

@@ -598,11 +598,18 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
     witness.eventually_sees(frozen, "silent");
     // Outlast every timeout, so that open connections are gone too.
     thread::sleep(Duration::from_secs(8));
-    must(&["unpause", &frozen.container]);
 
     // It slept for longer than it takes to call a host silent, but it was the
-    // one that was silent.
-    for _ in 0..20 {
+    // one that was silent. Nobody answers it at first, so if it counted the
+    // time it slept, it would call the others silent within 6 seconds.
+    for host in [author, witness] {
+        host.cut(frozen);
+    }
+
+    must(&["unpause", &frozen.container]);
+    let end = Instant::now() + Duration::from_secs(8);
+
+    while Instant::now() < end {
         for host in [author, witness] {
             assert_ne!(frozen.view_of(host).expect("it is up").0, "silent");
         }
@@ -610,6 +617,8 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
         thread::sleep(Duration::from_millis(100));
     }
 
+    author.mend();
+    witness.mend();
     frozen.eventually_knows(author, "1 while you slept");
     witness.eventually_sees(frozen, "alive");
 }
