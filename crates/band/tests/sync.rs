@@ -269,6 +269,16 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
     }
 }
 
+/// On a slow link the records can take too long, every time.
+#[test]
+fn heartbeats_get_through_even_if_no_record_does() {
+    let [earlier, later] = [&SESSIONS[1], &SESSIONS[3]].map(|shown| Mutex::new(shown.clone()));
+    let digest = 4 + lock(&later).digest().encode().len() as u64;
+    let [cut_off, _] = sync(&earlier, &later, 1 << 16, digest);
+    assert!(cut_off.is_err());
+    assert_eq!(lock(&earlier).digest(), lock(&later).digest());
+}
+
 /// Otherwise a host that restarts and asks everyone at once would get the same
 /// few records from all of them.
 #[test]

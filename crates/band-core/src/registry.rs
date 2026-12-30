@@ -94,11 +94,11 @@ impl Member {
         }
     }
 
-    /// How many ticks of `every` milliseconds this member may be quiet for.
-    /// One that beats more slowly than that gets longer.
-    fn quiet_limit(&self, every: u64) -> u64 {
+    /// How long this member may be quiet for, to a host that syncs `every` so
+    /// often. One that beats more slowly than that gets longer.
+    fn quiet_limit(&self, every: Duration) -> Duration {
         let theirs = self.session.as_ref().map_or(0, |session| session.every);
-        QUIET_LIMIT * u64::from(theirs).div_ceil(every).max(1)
+        QUIET_LIMIT * every.max(Duration::from_millis(theirs.into()))
     }
 }
 
@@ -170,9 +170,9 @@ impl Registry {
         // The first link heard only says how far the session had come, and
         // the host may have died since. A later one shows that it went on.
         if session.latest.count > 0 {
+            // It was cut off or frozen, and is back without a restart.
+            self.news |= member.detector.verdict() == Liveness::Silent;
             member.detector.alive();
-        } else {
-            member.detector.hint();
         }
 
         self.news |= heartbeat.is_farewell();
@@ -198,25 +198,17 @@ impl Registry {
     /// Lets one of this host's ticks pass, which are `every` apart. Returns
     /// the members that have now been quiet for long enough to dial.
     pub fn tick(&mut self, every: Duration) -> Vec<HostId> {
-        let every = u64::try_from(every.as_millis()).unwrap_or(u64::MAX).max(1);
         let mut quiet = vec![];
 
         for (id, member) in &mut self.members {
             let limit = member.quiet_limit(every);
 
-            if member.detector.tick(limit) && member.liveness() != Liveness::Left {
+            if member.detector.tick(every, limit) && member.liveness() != Liveness::Left {
                 quiet.push(*id);
             }
         }
 
         quiet
-    }
-
-    /// Whether `id` has shown no sign of life since [`Self::tick`] returned it.
-    pub fn is_quiet(&self, id: &HostId) -> bool {
-        self.members
-            .get(id)
-            .is_some_and(|member| member.detector.is_due())
     }
 
     /// Returns whether anything has come in since the last call that other

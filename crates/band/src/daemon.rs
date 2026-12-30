@@ -53,9 +53,10 @@ const FANOUT: usize = 4;
 /// out together.
 const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long a host that stops may take to say so. Docker kills a container
-/// that takes 10 seconds.
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a host that stops may take to say so, and then to hang up. Docker
+/// kills a container that takes 10 seconds.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(7);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How many quiet hosts to dial at the same moment. If many go quiet at once,
 /// dialing them all would make each too slow to answer in time.
@@ -154,7 +155,7 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
         daemon.leave().await;
     }
 
-    daemon.endpoint.close().await;
+    drop(timeout(CLOSE_TIMEOUT, daemon.endpoint.close()).await);
     result
 }
 
@@ -245,6 +246,15 @@ impl Daemon {
     fn beat(&self) {
         let mut heart = lock(&self.heart);
         let mut registry = lock(&self.registry);
+
+        if heart.is_superseded(&self.working_key, &registry) {
+            log(format_args!(
+                "the band had a later session of this host, so its clock \
+                 was wrong, now or before. If this keeps happening, another \
+                 daemon is running with the same keys"
+            ));
+        }
+
         heart.beat(&self.working_key, &mut registry, now(), rand::random());
     }
 
@@ -253,14 +263,14 @@ impl Daemon {
     async fn check(self: Arc<Self>, peer: Member) {
         let _slot = self.checks.acquire().await;
 
-        // It may have shown up while others were dialed.
-        if !lock(&self.registry).is_quiet(&peer.id) {
+        // On a bad network a single ping can fail by chance.
+        if self.ping(&peer).await.is_ok() {
             return;
         }
 
-        // On a bad network a single ping can fail by chance.
-        if self.ping(&peer).await.is_err() && self.ping(&peer).await.is_err() {
+        if let Err(e) = self.ping(&peer).await {
             lock(&self.registry).unanswered(&peer.id);
+            log(format_args!("{} does not answer: {e:#}", peer.id));
         }
     }
 
@@ -277,11 +287,6 @@ impl Daemon {
             self.log_changes(&mut seen);
 
             if lock(&self.heart).is_superseded(&self.working_key, &lock(&self.registry)) {
-                log(format_args!(
-                    "the band had a later session of this host, so its clock \
-                     was wrong, now or before. If this keeps happening, another \
-                     daemon is running with the same keys"
-                ));
                 self.beat();
             }
 
@@ -315,9 +320,9 @@ impl Daemon {
     }
 
     /// Returns whether this host's news is on its way: at least one peer has
-    /// it, or there is none to tell.
+    /// it, or none seems to be up, and then the regular syncs must do.
     async fn spread_news(self: &Arc<Self>) -> bool {
-        let mut syncs = self.sync_with_some();
+        let mut syncs = self.sync_with_some(&[Liveness::Alive, Liveness::Unknown]);
         let mut told = syncs.is_empty();
 
         while !told && let Some(synced) = syncs.join_next().await {
@@ -328,16 +333,20 @@ impl Daemon {
         told
     }
 
-    /// Starts syncs with a few random peers at once, those known to be up
-    /// first. Each returns whether it succeeded.
-    fn sync_with_some(self: &Arc<Self>) -> JoinSet<bool> {
+    /// Starts syncs with a few random peers at once, out of those with one of
+    /// the verdicts in `preferred`, and in that order. Each returns whether it
+    /// succeeded.
+    fn sync_with_some(self: &Arc<Self>, preferred: &[Liveness]) -> JoinSet<bool> {
         let mut peers: Vec<_> = self
             .peers()
-            .map(|peer| (lock(&self.registry).liveness(&peer.id), *peer))
-            .filter(|(liveness, _)| matches!(liveness, Liveness::Alive | Liveness::Unknown))
+            .filter_map(|peer| {
+                let liveness = lock(&self.registry).liveness(&peer.id);
+                let rank = preferred.iter().position(|one| *one == liveness)?;
+                Some((rank, *peer))
+            })
             .collect();
         peers.shuffle(&mut rand::rng());
-        peers.sort_by_key(|(liveness, _)| *liveness != Liveness::Alive);
+        peers.sort_by_key(|(rank, _)| *rank);
 
         peers
             .into_iter()
@@ -357,7 +366,10 @@ impl Daemon {
             now(),
             rand::random(),
         );
-        let mut syncs = self.sync_with_some();
+        // A host that finds all others silent may itself be the one that was
+        // cut off, and be back by now.
+        let preferred = [Liveness::Alive, Liveness::Unknown, Liveness::Silent];
+        let mut syncs = self.sync_with_some(&preferred);
         let mut told = syncs.is_empty();
         let finish = async {
             while let Some(synced) = syncs.join_next().await {

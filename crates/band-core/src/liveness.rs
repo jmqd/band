@@ -26,8 +26,8 @@ use crate::{
 /// signatures and costs hosts that start.
 pub const CHAIN_LEN: u16 = 1024;
 
-/// How many beats a host may miss before it is worth dialing.
-pub const QUIET_LIMIT: u64 = 6;
+/// How many intervals a host may be quiet for before it is worth dialing.
+pub const QUIET_LIMIT: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link([u8; Self::LEN]);
@@ -138,13 +138,10 @@ impl Heart {
             anchor,
             every: u32::try_from(every.as_millis()).unwrap_or(u32::MAX),
         };
-        let record = key.sign_session(number, &opening.encode());
-        let latest = Heartbeat {
-            session: record.version(),
-            count: 0,
-            link: anchor,
-        };
-        registry.merge(record);
+        registry.merge(key.sign_session(number, &opening.encode()));
+        let latest = registry
+            .heartbeat(&key.id())
+            .expect("a member holds its own session");
 
         Self {
             every,
@@ -172,19 +169,14 @@ impl Heart {
 
     /// Tells the band that this host is leaving on purpose.
     pub fn leave(&mut self, key: &WorkingKey, registry: &mut Registry, now: u64, secret: [u8; 32]) {
-        if self.is_superseded(key, registry) {
-            *self = Self::open(key, registry, self.every, now, secret);
-        }
-
+        // This leaves at least the secret, in a session that the band heeds.
+        self.beat(key, registry, now, secret);
         self.links.truncate(1);
         self.reveal(key, registry);
     }
 
     fn reveal(&mut self, key: &WorkingKey, registry: &mut Registry) {
-        let Some(link) = self.links.pop() else {
-            return;
-        };
-
+        let link = self.links.pop().expect("a beat leaves the secret");
         self.latest = Heartbeat {
             session: self.latest.session,
             count: CHAIN_LEN - self.links.len() as u16,
@@ -219,15 +211,15 @@ impl fmt::Display for Liveness {
     }
 }
 
-/// Judges one host by its signs of life. Time is counted in this host's own
+/// Judges one host by its signs of life. Time passes only with this host's own
 /// ticks, so one that was frozen does not wake up and find everyone silent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Detector {
     verdict: Liveness,
-    /// Ticks since the last sign of life.
-    quiet: u64,
-    /// Whether it has been quiet for so long that only an answer will do.
-    due: bool,
+    /// How long since the last sign of life.
+    quiet: Duration,
+    /// Whether `tick` has said to dial it since the last sign of life or hint.
+    dialed: bool,
 }
 
 impl Detector {
@@ -235,39 +227,38 @@ impl Detector {
         self.verdict
     }
 
-    pub(crate) fn is_due(&self) -> bool {
-        self.due
-    }
-
     pub(crate) fn alive(&mut self) {
         *self = Self {
             verdict: Liveness::Alive,
-            quiet: 0,
-            due: false,
+            quiet: Duration::ZERO,
+            dialed: false,
         };
     }
 
     /// Something about the host is new here, but it may be old elsewhere. That
-    /// is enough to give a silent host another chance to answer.
+    /// is enough to dial it once more at the next tick. A try that is still
+    /// under way may have begun before the host was up, and no longer counts.
     pub(crate) fn hint(&mut self) {
-        if self.verdict == Liveness::Silent {
-            self.due = false;
+        if self.dialed {
+            self.dialed = false;
+            self.quiet = Duration::MAX;
         }
     }
 
-    /// Returns whether it is time to dial the host, which is once in each
-    /// spell of `limit` quiet ticks or more.
-    pub(crate) fn tick(&mut self, limit: u64) -> bool {
-        self.quiet = self.quiet.saturating_add(1);
-        let dial = self.quiet >= limit && !self.due;
-        self.due |= dial;
+    /// Lets `every` pass. Returns whether it is time to dial the host, which is
+    /// once it has been quiet for `limit`, and then not again until it shows
+    /// something new.
+    pub(crate) fn tick(&mut self, every: Duration, limit: Duration) -> bool {
+        self.quiet = self.quiet.saturating_add(every);
+        let dial = self.quiet >= limit && !self.dialed;
+        self.dialed |= dial;
         dial
     }
 
     /// The host did not answer when dialed. A sign of life that came in
     /// meanwhile counts for more.
     pub(crate) fn unanswered(&mut self) {
-        if self.due {
+        if self.dialed {
             self.verdict = Liveness::Silent;
         }
     }
@@ -277,27 +268,33 @@ impl Detector {
 mod proofs {
     use super::*;
 
-    /// Kani tries every run of this many events, for every limit.
+    /// Kani tries every run of this many events, with any interval and with a
+    /// limit that can change at every tick.
     const EVENTS: usize = 10;
+
+    fn any_seconds() -> Duration {
+        Duration::from_secs(kani::any::<u32>().into())
+    }
 
     /// A host is called silent only after it has shown no sign of life for the
     /// whole limit and then failed to answer, and stays so until it shows one.
     #[kani::proof]
     #[kani::unwind(12)]
     fn only_a_quiet_host_that_does_not_answer_is_silent() {
-        let limit = kani::any();
+        let every = any_seconds();
         let mut detector = Detector::default();
-        let (mut quiet, mut dialed, mut silent) = (0, false, false);
+        let (mut quiet, mut dialed, mut silent) = (Duration::ZERO, false, false);
 
         for _ in 0..EVENTS {
             match kani::any_where(|event: &u8| *event < 4) {
                 0 => {
                     detector.alive();
-                    (quiet, dialed, silent) = (0, false, false);
+                    (quiet, dialed, silent) = (Duration::ZERO, false, false);
                 }
                 1 => {
-                    let dial = detector.tick(limit);
-                    quiet += 1;
+                    let limit = any_seconds();
+                    let dial = detector.tick(every, limit);
+                    quiet = quiet.saturating_add(every);
                     assert_eq!(dial, quiet >= limit && !dialed);
                     dialed |= dial;
                 }
@@ -307,7 +304,10 @@ mod proofs {
                 }
                 _ => {
                     detector.hint();
-                    dialed &= !silent;
+
+                    if dialed {
+                        (quiet, dialed) = (Duration::MAX, false);
+                    }
                 }
             }
 

@@ -5,10 +5,11 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicU16, Ordering},
         mpsc,
     },
@@ -16,6 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use band::sync;
+use band_core::ping;
+use iroh::{
+    Endpoint, RelayMode, SecretKey,
+    endpoint::{Builder, presets},
+};
+use rustls::crypto::aws_lc_rs;
 use tempfile::TempDir;
 
 /// How long anything may take before a test gives up on it.
@@ -40,6 +48,17 @@ impl Drop for Running {
 
 pub fn band() -> Command {
     Command::new(env!("CARGO_BIN_EXE_band"))
+}
+
+/// An endpoint that speaks to the daemon's level of cryptography.
+pub fn endpoint(key: SecretKey) -> Builder {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024];
+
+    Endpoint::builder(presets::Empty)
+        .crypto_provider(Arc::new(provider))
+        .relay_mode(RelayMode::Disabled)
+        .secret_key(key)
 }
 
 pub fn hosts<const N: usize>(dir: &TempDir) -> [Host; N] {
@@ -103,6 +122,23 @@ impl Host {
 
     pub fn run(&self, members: &Path) -> Running {
         Running::start(&mut self.daemon(members))
+    }
+
+    /// Takes this host's place on the network, for a test that answers calls
+    /// by hand.
+    pub async fn endpoint(&self) -> Endpoint {
+        let key = fs::read(self.home.join("ed25519.key")).expect("the key is readable");
+        let key = key[..].try_into().expect("a key is 32 bytes");
+        let address: SocketAddr = self.address().parse().expect("an address");
+
+        endpoint(SecretKey::from_bytes(key))
+            .alpns(vec![ping::ALPN.to_vec(), sync::ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(address)
+            .expect("one address")
+            .bind()
+            .await
+            .expect("the address is free")
     }
 }
 

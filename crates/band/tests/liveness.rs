@@ -4,11 +4,23 @@ mod common;
 
 use std::{
     fs::{self, File},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
+use band::sync::{self, exchange, lock};
+use band_core::{
+    HostId, Liveness, Registry,
+    ping::{PING, PONG},
+};
 use common::{Host, Running, eventually, hosts, members, stderr};
+use iroh::endpoint::Connection;
 use tempfile::TempDir;
 
 /// So long that no test sees a regular sync or a second beat.
@@ -75,10 +87,193 @@ fn a_host_that_dies_is_found_out_and_welcomed_back() {
 
     assert_eq!(hosts[0].liveness_of(&hosts[1]), "alive");
 
-    let _back = hosts[2].run(&members);
+    let log = dir.path().join("log");
+    let mut back = hosts[2].daemon(&members);
+    let _back = Running::start(back.stderr(File::create(&log).unwrap()));
 
     for observer in &hosts {
         observer.eventually_sees(&hosts[2], "alive");
+    }
+
+    // Its clock put the new session above the last one.
+    let log = fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("clock"), "{log}");
+}
+
+/// Answers calls to a host in its place, and counts them.
+struct StandIn {
+    syncs: Arc<AtomicUsize>,
+    /// What it has learned about its one caller.
+    registry: Arc<Mutex<Registry>>,
+}
+
+impl StandIn {
+    /// Hangs up on each call that `serves` rejects, given whether it is a sync
+    /// and how many calls of its kind came before.
+    async fn start(
+        host: &Host,
+        caller: &Host,
+        serves: impl Fn(bool, usize) -> bool + Send + 'static,
+    ) -> Self {
+        let endpoint = host.endpoint().await;
+        let caller: HostId = caller.id().parse().expect("a host ID");
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(Mutex::new(Registry::new([caller])));
+        let stand_in = Self {
+            syncs: syncs.clone(),
+            registry: registry.clone(),
+        };
+
+        tokio::spawn(async move {
+            let pings = AtomicUsize::new(0);
+
+            while let Some(incoming) = endpoint.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+
+                let is_sync = connection.alpn() == sync::ALPN;
+                let calls = if is_sync { &syncs } else { &pings };
+
+                if serves(is_sync, calls.fetch_add(1, Ordering::Relaxed)) {
+                    tokio::spawn(serve(connection, registry.clone(), caller));
+                } else {
+                    connection.close(0u32.into(), b"not now");
+                }
+            }
+        });
+
+        stand_in
+    }
+
+    fn syncs(&self) -> usize {
+        self.syncs.load(Ordering::Relaxed)
+    }
+}
+
+async fn serve(
+    connection: Connection,
+    registry: Arc<Mutex<Registry>>,
+    caller: HostId,
+) -> Result<()> {
+    let (mut send, mut receive) = connection.accept_bi().await?;
+
+    if connection.alpn() == sync::ALPN {
+        exchange(&registry, &caller, &mut send, &mut receive).await?;
+    } else {
+        receive.read_exact(&mut [0; PING.len()]).await?;
+        send.write_all(&PONG).await?;
+    }
+
+    send.finish()?;
+    connection.closed().await;
+    Ok(())
+}
+
+/// Nothing but the answers to its second tries shows that this host is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_misses_one_ping_of_two_is_alive() {
+    let dir = TempDir::new().unwrap();
+    let [observer, flaky]: [Host; 2] = hosts(&dir);
+    let members = members(&dir, "members", &[&observer, &flaky]);
+    let _flaky = StandIn::start(&flaky, &observer, |is_sync, nth| !is_sync && nth % 2 == 1).await;
+    let _observer = Running::start(&mut observer.daemon_every("0.2", &members));
+
+    eventually("the host is seen as alive", || {
+        let liveness = observer.liveness_of(&flaky);
+        assert_ne!(liveness, "silent");
+        (liveness == "alive").then_some(())
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+
+    while Instant::now() < end {
+        assert_eq!(observer.liveness_of(&flaky), "alive");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Each dial costs the host a handshake, and a thousand at once would make them
+/// all too slow to succeed.
+#[test]
+fn many_quiet_hosts_are_not_dialed_all_at_once() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 41] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let _observer = Running::start(&mut hosts[0].daemon_every("0.1", &members));
+    let silent = || {
+        let output = hosts[0].ask("records", &[]);
+        common::stdout(&output).matches(" silent ").count()
+    };
+    let first = eventually("some are silent", || Some(silent()).filter(|n| *n > 0));
+    assert!(first < 40, "all were dialed together");
+    eventually("all are silent", || (silent() == 40).then_some(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
+    let dir = TempDir::new().unwrap();
+    let [teller, busy]: [Host; 2] = hosts(&dir);
+    let members = members(&dir, "members", &[&teller, &busy]);
+    let peer = StandIn::start(&busy, &teller, |is_sync, nth| !is_sync || nth > 0).await;
+    let _teller = Running::start(&mut teller.daemon_every(NEVER, &members));
+
+    let id: HostId = teller.id().parse().unwrap();
+    eventually("the news arrives", || {
+        (lock(&peer.registry).liveness(&id) == Liveness::Alive).then_some(())
+    });
+    thread::sleep(Duration::from_secs(5));
+    assert!(peer.syncs() <= 3, "{} syncs", peer.syncs());
+}
+
+/// However large the band, a host starts one sync in each interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_host_syncs_with_one_other_at_a_time() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 6] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let [idle, others @ ..] = &hosts;
+    let mut peers = vec![];
+
+    for other in others {
+        peers.push(StandIn::start(other, idle, |_, _| true).await);
+    }
+
+    let syncs = || peers.iter().map(StandIn::syncs).sum::<usize>();
+    let _idle = Running::start(&mut idle.daemon_every("0.5", &members));
+    // Until the news of its start is out.
+    thread::sleep(Duration::from_secs(3));
+    let before = syncs();
+    thread::sleep(Duration::from_secs(10));
+    let count = syncs() - before;
+    // Around 20, and 100 if it called every peer in each interval.
+    assert!((8..=40).contains(&count), "{count} syncs");
+}
+
+/// It cannot know that it is no longer cut off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_finds_everyone_silent_still_says_that_it_leaves() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 2] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let [leaving, other] = &hosts;
+    let id: HostId = leaving.id().parse().unwrap();
+    let healed = Arc::new(AtomicBool::new(false));
+    let serves = healed.clone();
+    let peer = StandIn::start(other, leaving, move |_, _| serves.load(Ordering::Relaxed)).await;
+
+    for heals in [false, true] {
+        healed.store(false, Ordering::Relaxed);
+        let log = dir.path().join("log");
+        let mut daemon = leaving.daemon(&members);
+        let running = Running::start(daemon.stderr(File::create(&log).unwrap()));
+        leaving.eventually_sees(other, "silent");
+        healed.store(heals, Ordering::Relaxed);
+        running.stops();
+
+        let has_left = lock(&peer.registry).liveness(&id) == Liveness::Left;
+        let log = fs::read_to_string(&log).unwrap();
+        assert_eq!(has_left, heals, "{log}");
+        assert_eq!(log.contains("could not tell"), !heals, "{log}");
     }
 }
 
@@ -102,20 +297,44 @@ fn a_quiet_host_that_answers_is_not_called_silent() {
     }
 }
 
+/// The same host at another address, with a home of its own.
+fn copy_of(host: &Host, address: &str, home: &Path) -> Host {
+    fs::create_dir(home).expect("the home is new");
+
+    for key in ["ml-dsa-87.key", "ed25519.key"] {
+        fs::copy(host.home.join(key), home.join(key)).expect("the host has keys");
+    }
+
+    Host {
+        home: home.to_owned(),
+        line: host.line.replace(host.address(), address),
+    }
+}
+
+/// The copy starts later, so it stands for an earlier run of the host whose
+/// clock was ahead.
+#[test]
+fn a_host_whose_session_is_not_the_latest_does_not_wait_to_open_another() {
+    let dir = TempDir::new().unwrap();
+    let [host, witness, spare]: [Host; 3] = hosts(&dir);
+    let copy = copy_of(&host, spare.address(), &dir.path().join("copy"));
+    let real = members(&dir, "members", &[&host, &witness]);
+    let other = members(&dir, "other", &[&copy, &witness]);
+
+    let _witness = Running::start(&mut witness.daemon_every(NEVER, &real));
+    let _host = Running::start(&mut host.daemon_every(NEVER, &real));
+    Running::start(&mut copy.daemon_every(NEVER, &other)).stops();
+    witness.eventually_sees(&host, "left");
+    // This makes it sync with the witness, which tells it of the other session.
+    host.publish("still here");
+    witness.eventually_sees(&host, "alive");
+}
+
 #[test]
 fn two_daemons_with_the_same_keys_are_reported() {
     let dir = TempDir::new().unwrap();
     let [host, witness, spare]: [Host; 3] = hosts(&dir);
-    let address = spare.address();
-    let copy = Host {
-        home: dir.path().join("copy"),
-        line: host.line.replace(host.address(), address),
-    };
-    fs::create_dir(&copy.home).unwrap();
-
-    for key in ["ml-dsa-87.key", "ed25519.key"] {
-        fs::copy(host.home.join(key), copy.home.join(key)).unwrap();
-    }
+    let copy = copy_of(&host, spare.address(), &dir.path().join("copy"));
 
     let real = members(&dir, "members", &[&host, &witness]);
     let other = members(&dir, "other", &[&copy, &witness]);

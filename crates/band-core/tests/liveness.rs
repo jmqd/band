@@ -102,7 +102,7 @@ fn is_not_behind(now: &Registry, before: &Registry) -> bool {
     again.digest() == now.digest()
 }
 
-fn quiet_for(registry: &mut Registry, ticks: u64) -> Vec<HostId> {
+fn quiet_for(registry: &mut Registry, ticks: u32) -> Vec<HostId> {
     (0..ticks).flat_map(|_| registry.tick(EVERY)).collect()
 }
 
@@ -172,20 +172,19 @@ fn a_host_is_dialed_once_when_quiet_and_silent_only_if_it_does_not_answer() {
         "not quiet enough"
     );
     assert!(registry.tick(EVERY).contains(&id(0)));
-    assert!(registry.is_quiet(&id(0)));
     assert_eq!(registry.liveness(&id(0)), Liveness::Alive, "not dialed yet");
 
     // It answers this time.
     registry.answered(&id(0));
-    assert!(!registry.is_quiet(&id(0)));
     assert_eq!(quiet_for(&mut registry, QUIET_LIMIT), [id(0)]);
     registry.unanswered(&id(0));
     assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
     assert_eq!(quiet_for(&mut registry, 5 * QUIET_LIMIT), []);
 
     // It starts for the first time, and this host hears so from another. That
-    // could be old news, so it asks.
-    tell(&Host::start(0, 1).registry, &mut registry);
+    // could be old news, so it asks, and at once however slowly the host beats.
+    let slow = Host::start_with(0, 1, Duration::from_secs(3600), secret());
+    tell(&slow.registry, &mut registry);
     assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
     assert_eq!(registry.tick(EVERY), [id(0)]);
     registry.answered(&id(0));
@@ -193,14 +192,26 @@ fn a_host_is_dialed_once_when_quiet_and_silent_only_if_it_does_not_answer() {
 }
 
 #[test]
+fn a_host_that_starts_while_it_is_dialed_is_dialed_again() {
+    let mut registry = empty();
+    assert!(quiet_for(&mut registry, QUIET_LIMIT).contains(&id(0)));
+    tell(&Host::start(0, 1).registry, &mut registry);
+    registry.unanswered(&id(0));
+    assert_eq!(registry.liveness(&id(0)), Liveness::Unknown);
+    assert_eq!(registry.tick(EVERY), [id(0)]);
+    registry.unanswered(&id(0));
+    assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
+}
+
+#[test]
 fn a_host_that_beats_slowly_is_given_the_time_it_asked_for() {
-    for (every, limit) in [(1, 1), (30, 1), (31, 2), (3600, 120)] {
+    for (every, limit) in [(1, 6), (30, 6), (31, 7), (3600, 720)] {
         let subject = Host::start_with(0, 1, Duration::from_secs(every), secret());
         let mut observer = empty();
         tell(&subject.registry, &mut observer);
         observer.answered(&id(0));
         let ticks = (1..).find(|_| observer.tick(Duration::from_secs(30)).contains(&id(0)));
-        assert_eq!(ticks, Some(limit * QUIET_LIMIT), "{every} s");
+        assert_eq!(ticks, Some(limit), "{every} s");
     }
 }
 
@@ -291,13 +302,20 @@ fn only_values_and_hosts_that_come_or_go_are_news() {
     assert!(is_news(&|registry| tell(&renewed.registry, registry)));
     assert!(!is_news(&|registry| tell(&renewed.registry, registry)));
     let mut returned = Host::start(0, 3);
+    returned.beat(3);
     assert!(is_news(&|registry| tell(&returned.registry, registry)));
 
-    // This time it dies without a word.
-    assert!(!is_news(&|registry| {
+    // Then it goes silent twice. The first time it was only cut off, and the
+    // second time it had died.
+    let goes_silent = |registry: &mut Registry| {
         quiet_for(registry, QUIET_LIMIT);
         registry.unanswered(&id(0));
-    }));
+        assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
+    };
+    assert!(!is_news(&goes_silent));
+    returned.beat(3);
+    assert!(is_news(&|registry| tell(&returned.registry, registry)));
+    assert!(!is_news(&goes_silent));
     returned = Host::start(0, 4);
     assert!(is_news(&|registry| tell(&returned.registry, registry)));
 }

@@ -3,28 +3,13 @@
 
 mod common;
 
-use std::{collections::BTreeMap, fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, time::Duration};
 
 use band::sync;
-use common::{Host, Running, eventually, hosts, line_about, members, stderr, stdout};
-use iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{Builder, presets},
-};
-use rustls::crypto::aws_lc_rs;
+use common::{Host, Running, endpoint, eventually, hosts, line_about, members, stderr, stdout};
+use iroh::{EndpointAddr, SecretKey};
 use tempfile::TempDir;
 use tokio::{net::UdpSocket, time::timeout};
-
-/// An endpoint that speaks to the daemon's level of cryptography.
-fn endpoint(key: SecretKey) -> Builder {
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024];
-
-    Endpoint::builder(presets::Empty)
-        .crypto_provider(Arc::new(provider))
-        .relay_mode(RelayMode::Disabled)
-        .secret_key(key)
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
@@ -37,18 +22,7 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
 
     // The second host hangs up on everyone, with words that would end the
     // answer to a ping if the daemon repeated them as they are.
-    let seed: [u8; 32] = fs::read(hosts[1].home.join("ed25519.key")).unwrap()[..]
-        .try_into()
-        .unwrap();
-    let address: SocketAddr = hosts[1].address().parse().unwrap();
-    let liar = endpoint(SecretKey::from_bytes(&seed))
-        .alpns(vec![b"band/ping/0".to_vec(), sync::ALPN.to_vec()])
-        .clear_ip_transports()
-        .bind_addr(address)
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let liar = hosts[1].endpoint().await;
     tokio::spawn(async move {
         while let Some(incoming) = liar.accept().await {
             if let Ok(connection) = incoming.await {
