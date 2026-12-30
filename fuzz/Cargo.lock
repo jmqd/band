@@ -201,7 +201,6 @@ dependencies = [
  "iroh",
  "rand",
  "rustls",
- "time",
  "tokio",
 ]
 
@@ -210,8 +209,10 @@ name = "band-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "data-encoding",
  "thiserror 2.0.27",
+ "time",
 ]
 
 [[package]]

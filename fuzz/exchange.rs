@@ -4,18 +4,24 @@
 //! genuine records and heartbeats, and never go back.
 #![no_main]
 
-use std::{
-    sync::{LazyLock, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use arbitrary::Arbitrary;
 use band::sync::{exchange, lock};
-use band_core::{Digest, Heart, Record, Registry, WorkingKey};
+use band_core::{
+    chain::Secret,
+    clock::WallTime,
+    digest::Digest,
+    heart::Heart,
+    identity::WorkingKey,
+    payload::Payload,
+    record::Record,
+    registry::Registry,
+};
 use libfuzzer_sys::fuzz_target;
 
-static KEYS: LazyLock<[WorkingKey; 3]> =
-    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[Arc<WorkingKey>; 3]> =
+    LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
 /// What the peer has to work with.
 struct Genuine {
@@ -31,21 +37,24 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
     let (mut records, mut digests) = (vec![], vec![]);
 
     for key in &*KEYS {
-        for seq in [1, 2] {
-            records.push(key.sign(seq, b"payload").expect("a short payload"));
+        for number in [1, 2] {
+            let now = WallTime::from_millis(number.into());
+            let secret = |byte| Secret::from_random([byte; 32]);
+            let payload = Payload::new("payload").expect("it is short");
             let mut host = Registry::new([key.id()]);
-            let every = Duration::from_secs(1);
-            let mut heart = Heart::open(key, &mut host, every, seq, [seq as u8; 32]);
+            records.push(host.next_announcement(key, now, payload).into());
+            let every = "1".parse().expect("a second");
+            let mut heart = Heart::open(key.clone(), &mut host, every, now, secret(number));
             let nothing = Digest::decode(&[]).expect("an empty digest");
             records.extend(host.missing_from(&nothing));
             digests.push(host.digest().encode());
 
             for _ in 0..5 {
-                heart.beat(key, &mut host, seq, [0; 32]);
+                heart.beat(&mut host, now, secret(0));
                 digests.push(host.digest().encode());
             }
 
-            heart.leave(key, &mut host, seq, [0; 32]);
+            heart.leave(&mut host, now, secret(0));
             digests.push(host.digest().encode());
         }
     }
@@ -96,7 +105,7 @@ fn frame(sent: &mut Vec<u8>, bytes: &[u8]) {
 
 fuzz_target!(|input: Input| {
     let Genuine { records, digests } = &*GENUINE;
-    let mut registry = Registry::new(KEYS[..2].iter().map(WorkingKey::id));
+    let mut registry = Registry::new(KEYS[..2].iter().map(|key| key.id()));
     for which in input.held.into_iter().flatten() {
         registry.merge(pick(records, which).clone());
         let digest = Digest::decode(pick(digests, which)).expect("a genuine digest");
@@ -134,7 +143,7 @@ fuzz_target!(|input: Input| {
     assert_eq!(again.digest(), after.digest(), "went back to an old beat");
     let stranger = KEYS[2].id();
     assert!(
-        after.get(&stranger).is_none() && after.heartbeat(&stranger).is_none(),
+        after.announcement(&stranger).is_none() && after.heartbeat(&stranger).is_none(),
         "took a stranger's record"
     );
     for record in after.iter().filter_map(|(_, record)| record) {

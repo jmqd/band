@@ -6,35 +6,44 @@ use std::{
     sync::LazyLock,
 };
 
-use band_core::{Digest, HostId, Record, Registry, Version, WorkingKey};
+use band_core::{
+    clock::WallTime,
+    digest::Digest,
+    identity::{HostId, WorkingKey},
+    payload::Payload,
+    record::Announcement,
+    registry::Registry,
+    version::Version,
+};
 use proptest::{collection::vec, prelude::*};
 
 const HOSTS: usize = 4;
-const SEQS: u64 = 4;
+const TIMES: u64 = 4;
 
 static KEYS: LazyLock<[WorkingKey; HOSTS]> =
     LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
-/// Records of every host, with two different payloads for each number: the
-/// second stands for a host that reuses a number.
-static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
+/// Records of every host, with two different payloads for each time: the
+/// second stands for a host that uses a time twice.
+static RECORDS: LazyLock<Vec<Announcement>> = LazyLock::new(|| {
     KEYS.iter()
         .flat_map(|key| {
-            (1..=SEQS).flat_map(move |seq| [sign(key, seq, "first"), sign(key, seq, "second")])
+            (1..=TIMES).flat_map(move |time| [sign(key, time, "first"), sign(key, time, "second")])
         })
         .collect()
 });
 
-fn sign(key: &WorkingKey, seq: u64, payload: &str) -> Record {
-    key.sign(seq, payload.as_bytes())
-        .expect("the payload is short enough")
+/// What the host would sign if it knew of nothing it had signed before.
+fn sign(key: &WorkingKey, now: u64, payload: &'static str) -> Announcement {
+    let payload = Payload::new(payload).expect("it is short");
+    empty().next_announcement(key, WallTime::from_millis(now), payload)
 }
 
 fn empty() -> Registry {
     Registry::new(KEYS.iter().map(WorkingKey::id))
 }
 
-fn holding<'a>(records: impl IntoIterator<Item = &'a Record>) -> Registry {
+fn holding<'a>(records: impl IntoIterator<Item = &'a Announcement>) -> Registry {
     let mut registry = empty();
 
     for record in records {
@@ -44,7 +53,7 @@ fn holding<'a>(records: impl IntoIterator<Item = &'a Record>) -> Registry {
     registry
 }
 
-fn records() -> impl Strategy<Value = Vec<Record>> {
+fn records() -> impl Strategy<Value = Vec<Announcement>> {
     vec(proptest::sample::select(&RECORDS[..]), 0..24)
 }
 
@@ -57,7 +66,7 @@ fn send(from: &Registry, to: &mut Registry) {
 
 /// The greatest version of each author among `records`, worked out without
 /// the registry.
-fn greatest<'a>(records: impl IntoIterator<Item = &'a Record>) -> BTreeMap<HostId, Version> {
+fn greatest<'a>(records: impl IntoIterator<Item = &'a Announcement>) -> BTreeMap<HostId, Version> {
     let mut greatest = BTreeMap::new();
 
     for record in records {
@@ -138,8 +147,13 @@ proptest! {
 fn a_record_from_outside_the_band_changes_nothing() {
     let mut registry = empty();
     let stranger = WorkingKey::from_seed(&[99; 32]);
-    registry.merge(stranger.sign(1, b"let me in").unwrap());
-    assert_eq!(registry.get(&stranger.id()).map(Record::author), None);
+    registry.merge(sign(&stranger, 1, "let me in"));
+    assert_eq!(
+        registry
+            .announcement(&stranger.id())
+            .map(Announcement::author),
+        None
+    );
     assert_eq!(registry.digest(), empty().digest());
 }
 
@@ -181,12 +195,12 @@ fn step() -> impl Strategy<Value = Step> {
 
 struct Host {
     registry: Registry,
-    disk: Option<Record>,
+    disk: Option<Announcement>,
 }
 
 struct Band {
     hosts: [Host; HOSTS],
-    announced: Vec<Record>,
+    announced: Vec<Announcement>,
     rolled_back: BTreeSet<HostId>,
 }
 
@@ -207,9 +221,10 @@ impl Band {
             Step::Announce { host, now } => {
                 let key = &KEYS[host];
                 let host = &mut self.hosts[host];
-                // The payload is unique, so a reused number is a real conflict.
-                let payload = self.announced.len().to_string();
-                let record = sign(key, host.registry.next_seq(&key.id(), now), &payload);
+                // The payload is unique, so a reused time is a real conflict.
+                let payload = Payload::new(self.announced.len().to_string()).expect("it is short");
+                let now = WallTime::from_millis(now);
+                let record = host.registry.next_announcement(key, now, payload);
                 host.disk = Some(record.clone());
                 host.registry.merge(record.clone());
                 self.announced.push(record);

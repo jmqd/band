@@ -28,16 +28,16 @@ namespace Band
 /-! ## Versions -/
 
 structure Version where
-  seq : Nat
-  payloadHash : Nat
+  time : Nat
+  contentHash : Nat
 deriving DecidableEq
 
-/-- Compares by sequence number, then by hash. `none` stands for a member that
+/-- Compares by timestamp, then by hash. `none` stands for a member that
 has not been heard from, and is less than every version, as in Rust. -/
 def Less : Option Version → Option Version → Prop
   | _, none => False
   | none, some _ => True
-  | some a, some b => a.seq < b.seq ∨ (a.seq = b.seq ∧ a.payloadHash < b.payloadHash)
+  | some a, some b => a.time < b.time ∨ (a.time = b.time ∧ a.contentHash < b.contentHash)
 
 /-- `a` is no greater than `b`. -/
 def AtMost (a b : Option Version) : Prop := ¬ Less b a
@@ -46,7 +46,7 @@ instance : (a b : Option Version) → Decidable (Less a b)
   | _, none => .isFalse id
   | none, some _ => .isTrue trivial
   | some a, some b =>
-    inferInstanceAs (Decidable (a.seq < b.seq ∨ (a.seq = b.seq ∧ a.payloadHash < b.payloadHash)))
+    inferInstanceAs (Decidable (a.time < b.time ∨ (a.time = b.time ∧ a.contentHash < b.contentHash)))
 
 theorem AtMost.refl (a : Option Version) : AtMost a a := by
   cases a <;> simp [AtMost, Less]
@@ -70,10 +70,10 @@ variable {Host Payload : Type} [DecidableEq Host] (hash : Payload → Nat)
 
 structure Record (Host Payload : Type) where
   author : Host
-  seq : Nat
+  time : Nat
   payload : Payload
 
-def Record.version (r : Record Host Payload) : Version := ⟨r.seq, hash r.payload⟩
+def Record.version (r : Record Host Payload) : Version := ⟨r.time, hash r.payload⟩
 
 /-- For each host, the greatest record seen so far, or none. -/
 abbrev Registry (Host Payload : Type) := Host → Option (Record Host Payload)
@@ -249,11 +249,11 @@ def update {β : Type} (f : Host → β) (h : Host) (b : β) : Host → β :=
 
 def Band.start : Band Host Payload := ⟨fun _ => .empty, fun _ => none, []⟩
 
-/-- The least sequence number that `h` may give its next record. -/
-def Band.nextSeq (b : Band Host Payload) (h : Host) : Nat :=
+/-- The least timestamp that `h` may give its next record. -/
+def Band.nextTime (b : Band Host Payload) (h : Host) : Nat :=
   match b.registry h h with
   | none => 0
-  | some r => r.seq + 1
+  | some r => r.time + 1
 
 /-- The registry a daemon starts with. -/
 def Band.fromDisk (b : Band Host Payload) (h : Host) : Registry Host Payload :=
@@ -263,9 +263,9 @@ def Band.fromDisk (b : Band Host Payload) (h : Host) : Registry Host Payload :=
 
 /-- Everything that can happen. A sync is a run of `receive` steps. The network
 chooses which announced records arrive, where, when and how often. A host's
-clock chooses its next number, however wrong it is, but never one too low. -/
+clock chooses its next timestamp, however wrong it is, but never one too low. -/
 inductive Step : Band Host Payload → Band Host Payload → Prop
-  | announce (b h r) : r.author = h → b.nextSeq h ≤ r.seq →
+  | announce (b h r) : r.author = h → b.nextTime h ≤ r.time →
       Step b { registry := update b.registry h ((b.registry h).merge hash r)
                disk := update b.disk h (some r)
                announced := r :: b.announced }
@@ -290,9 +290,9 @@ structure Sound (b : Band Host Payload) : Prop where
     AtMost (some (r.version hash)) ((b.disk r.author).map (Record.version hash))
   /-- A running host always holds its own latest record. -/
   remembers : ∀ h, (b.disk h).map (Record.version hash) = (b.registry h).digest hash h
-  /-- No host has given two records the same number. -/
+  /-- No host has given two records the same timestamp. -/
   unique : ∀ r q, r ∈ b.announced → q ∈ b.announced →
-    r.author = q.author → r.seq = q.seq → r = q
+    r.author = q.author → r.time = q.time → r = q
 
 omit [DecidableEq Host] in
 theorem Sound.start : Sound hash (Band.start : Band Host Payload) := by
@@ -309,11 +309,11 @@ theorem Sound.author_ahead {b : Band Host Payload} (s : Sound hash b) {r : Recor
   rw [← s.remembers]; exact s.latest r h
 
 omit [DecidableEq Host] in
-/-- The next number is greater than every number the host has used. -/
+/-- The next timestamp is greater than every one the host has used. -/
 theorem Sound.next_is_new {b : Band Host Payload} (s : Sound hash b) {r : Record Host Payload}
-    (h : r ∈ b.announced) : r.seq < b.nextSeq r.author := by
+    (h : r ∈ b.announced) : r.time < b.nextTime r.author := by
   have ahead := s.author_ahead h
-  unfold Band.nextSeq
+  unfold Band.nextTime
   cases held : b.registry r.author r.author with
   | none => simp [Registry.digest, held, AtMost, Less] at ahead
   | some q =>
@@ -349,13 +349,13 @@ theorem Sound.receive {b : Band Host Payload} (s : Sound hash b) (h : Host)
   unique := s.unique
 
 theorem Sound.announce {b : Band Host Payload} (s : Sound hash b) {h : Host}
-    {r : Record Host Payload} (own : r.author = h) (next : b.nextSeq h ≤ r.seq) :
+    {r : Record Host Payload} (own : r.author = h) (next : b.nextTime h ≤ r.time) :
     Sound hash { registry := update b.registry h ((b.registry h).merge hash r)
                  disk := update b.disk h (some r)
                  announced := r :: b.announced } := by
   subst own
   have newer : Less ((b.registry r.author).digest hash r.author) (some (r.version hash)) := by
-    unfold Band.nextSeq at next
+    unfold Band.nextTime at next
     unfold Registry.digest
     split at next <;> simp_all [Less, Record.version]
     omega
@@ -392,7 +392,7 @@ theorem Sound.announce {b : Band Host Payload} (s : Sound hash b) {h : Host}
     · subst x
       rw [Registry.digest_merge, ite_eq_left ⟨rfl, newer⟩]; rfl
     · exact s.remembers x
-  · intro p q hp hq author seq
+  · intro p q hp hq author time
     cases hp with
     | head =>
       cases hq with
@@ -407,7 +407,7 @@ theorem Sound.announce {b : Band Host Payload} (s : Sound hash b) {h : Host}
         have := s.next_is_new hp
         rw [author] at this
         omega
-      | tail _ hq => exact s.unique p q hp hq author seq
+      | tail _ hq => exact s.unique p q hp hq author time
 
 theorem Sound.crash {b : Band Host Payload} (s : Sound hash b) (h : Host) :
     Sound hash { b with registry := update b.registry h (b.fromDisk hash h) } := by
@@ -451,7 +451,7 @@ theorem Sound.step {b c : Band Host Payload} (s : Sound hash b) (t : Step hash b
   | crash h => exact s.crash h
 
 /-- **Safety.** Whatever the network does and whoever crashes, every host holds
-only genuine records, no number is used twice, and no author falls behind
+only genuine records, no timestamp is used twice, and no author falls behind
 itself. -/
 theorem Reachable.sound {b : Band Host Payload} (h : Reachable hash b) : Sound hash b := by
   induction h with
@@ -468,7 +468,7 @@ def Registry.learn (hash : Payload → Nat) (members : List Host) (y x : Registr
 
 /-- **A complete sync levels both hosts**, whatever has happened to them
 before. In particular it does so after one of them was restored from an old
-backup and gave a number to a second record. -/
+backup and gave a timestamp to a second record. -/
 theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
     {x y : Registry Host Payload} (fx : x.Filed) (fy : y.Filed)
     {dx dy : Host → Option Version} (sx : x.Sent hash dx) (sy : y.Sent hash dy) (a : Host) :

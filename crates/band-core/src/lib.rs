@@ -3,16 +3,43 @@
 //! Nothing in this crate does I/O: no sockets, no clocks, no threads. The
 //! daemon calls it and carries out what it returns, so tests can run a whole
 //! band in one thread and choose every order of events.
+//!
+//! Each module holds one idea, and uses only modules above it in this list:
+//!
+//! - `wire` and `hash`: arrays of bytes, and what a hash is
+//! - [`clock`]: when a host signed something, by its hybrid clock
+//! - [`payload`]: bytes that Band carries and never reads
+//! - [`interval`]: how often a host shows that it is up
+//! - [`identity`]: who a host is, and the key that proves it
+//! - [`version`]: which of two records is the newer
+//! - [`chain`]: many signs of life for the price of one signature
+//! - `envelope`: how a host seals what it signs, whatever that says
+//! - [`record`]: what hosts sign, one type for each kind
+//! - [`heartbeat`]: a sign of life that any host may pass on
+//! - [`digest`]: what a host tells another it holds
+//! - [`liveness`]: how a host judges whether another is up
+//! - [`registry`]: what one host knows about every member
+//! - [`heart`]: this host's open session, which its heartbeats come from
+//!
+//! Bytes from outside are parsed once, where they come in. A type here keeps
+//! its promise from the moment it exists, so nothing checks it again. What
+//! another host only claims has a type that says so, until it is proven.
 
-mod liveness;
-mod record;
-mod registry;
-
-pub use liveness::{CHAIN_LEN, Heart, Heartbeat, Liveness, QUIET_LIMIT};
-pub use record::{
-    HostId, Kind, ParseHostIdError, PayloadTooLong, Record, RecordError, Version, WorkingKey,
-};
-pub use registry::{Digest, DigestError, Registry};
+pub mod chain;
+pub mod clock;
+pub mod digest;
+mod envelope;
+mod hash;
+pub mod heart;
+pub mod heartbeat;
+pub mod identity;
+pub mod interval;
+pub mod liveness;
+pub mod payload;
+pub mod record;
+pub mod registry;
+pub mod version;
+mod wire;
 
 /// One question and one answer on a fresh stream.
 ///

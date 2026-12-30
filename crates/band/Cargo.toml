@@ -14,7 +14,6 @@ clap = { version = "4", features = ["derive"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
-time = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]

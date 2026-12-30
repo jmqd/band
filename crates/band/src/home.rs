@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use band_core::{Kind, Record, WorkingKey};
+use anyhow::{Context, Result, bail};
+use band_core::{identity::WorkingKey, record::Announcement};
 use iroh::SecretKey;
 use tokio::net::{UnixListener, UnixStream};
 
@@ -133,35 +133,29 @@ impl Home {
 }
 
 /// A home that no other process can lock. Two daemons that shared one would
-/// each announce under the same sequence numbers.
+/// each announce for the same host.
 pub struct LockedHome {
     home: Home,
     _lock: File,
 }
 
 impl LockedHome {
-    /// Returns the last record that this host announced, if it ever has.
-    pub fn record(&self) -> Result<Option<Record>> {
+    /// Returns this host's last announcement, if it ever made one.
+    pub fn announcement(&self) -> Result<Option<Announcement>> {
         let path = self.home.record_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-        };
-        let record = Record::decode(&bytes)
-            .with_context(|| format!("{} does not hold a valid record", path.display()))?;
-        ensure!(
-            record.kind() == Kind::Announcement,
-            "{} holds the start of a session, not an announcement",
-            path.display()
-        );
 
-        Ok(Some(record))
+        match fs::read(&path) {
+            Ok(bytes) => Announcement::decode(bytes)
+                .map(Some)
+                .with_context(|| format!("{} does not hold a valid announcement", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
     }
 
-    /// Replaces this host's record for good.
-    pub fn save(&self, record: &Record) -> Result<()> {
-        self.write(&self.home.record_path(), record.as_bytes())
+    /// Replaces this host's last announcement for good.
+    pub fn save(&self, announcement: &Announcement) -> Result<()> {
+        self.write(&self.home.record_path(), announcement.as_bytes())
     }
 
     /// Writes a private file whole. After a crash the file is as it was before

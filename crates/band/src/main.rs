@@ -2,9 +2,10 @@ mod daemon;
 mod home;
 mod members;
 
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, path::PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
+use band_core::interval::Interval;
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -44,8 +45,8 @@ enum Command {
         /// differ. One that is quiet for six times as long, by its own interval
         /// or the observer's, whichever is longer, is dialed, and is silent if
         /// it does not answer.
-        #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = parse_interval)]
-        sync_every: Duration,
+        #[arg(long, value_name = "SECONDS", default_value = "30")]
+        sync_every: Interval,
     },
     /// Call every member directly and print who answers. Fails unless all do.
     Rollcall(HomeArg),
@@ -66,16 +67,6 @@ enum Command {
     /// themselves who is alive, and can be wrong. The time is by the host's own
     /// clock.
     Members(HomeArg),
-}
-
-fn parse_interval(text: &str) -> Result<Duration> {
-    let seconds: f64 = text.parse().context("not a number of seconds")?;
-    ensure!(
-        (0.1..=3600.0).contains(&seconds),
-        "not between 0.1 and 3600 seconds"
-    );
-
-    Ok(Duration::from_secs_f64(seconds))
 }
 
 fn main() -> Result<()> {

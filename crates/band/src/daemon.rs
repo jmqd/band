@@ -8,14 +8,21 @@ use std::{
         mpsc::{SyncSender, sync_channel},
     },
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use band::sync::{self, exchange, lock};
 use band_core::{
-    Heart, HostId, Liveness, Registry, WorkingKey,
+    chain::Secret,
+    clock::{Timestamp, WallTime},
+    heart::Heart,
+    identity::{HostId, WorkingKey},
+    interval::Interval,
+    liveness::Liveness,
+    payload::Payload,
     ping::{self, PING, PONG},
+    registry::Registry,
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -23,7 +30,6 @@ use iroh::{
 };
 use rand::seq::SliceRandom;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
-use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -75,24 +81,25 @@ const NOT_A_MEMBER: u32 = 1;
 
 struct Daemon {
     /// Held for the whole of each announcement, so that every record gets its
-    /// own number. It has its own lock so that a slow disk delays nothing else.
+    /// own time. It has its own lock so that a slow disk delays nothing else.
     home: Mutex<LockedHome>,
-    working_key: WorkingKey,
+    working_key: Arc<WorkingKey>,
     endpoint: Endpoint,
     members: Members,
     registry: Mutex<Registry>,
     /// This host's session. Take this lock before the registry's.
     heart: Mutex<Heart>,
     checks: Semaphore,
-    sync_every: Duration,
+    sync_every: Interval,
 }
 
 /// Runs until the process is told to stop.
-pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<()> {
+pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<()> {
     let Keys {
         working_key,
         endpoint_key,
     } = home.keys()?;
+    let working_key = Arc::new(working_key);
     let home = home.lock()?;
     let id = working_key.id();
     let member = members
@@ -105,13 +112,13 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
     );
     let mut registry = Registry::new(members.iter().map(|member| member.id));
 
-    if let Some(record) = home.record()? {
+    if let Some(announcement) = home.announcement()? {
         ensure!(
-            record.author() == id,
+            announcement.author() == id,
             "the record saved here belongs to another host, {}",
-            record.author()
+            announcement.author()
         );
-        registry.merge(record);
+        registry.merge(announcement);
     }
 
     let mut terminate = signal(SignalKind::terminate())?;
@@ -119,11 +126,11 @@ pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<(
     let socket = home.listen()?;
     println!("ready {id} {}", member.address);
     let heart = Heart::open(
-        &working_key,
+        working_key.clone(),
         &mut registry,
         sync_every,
         now(),
-        rand::random(),
+        secret(),
     );
 
     let daemon = Arc::new(Daemon {
@@ -205,31 +212,32 @@ impl Daemon {
         self.members.iter().filter(|member| member.id != self.id())
     }
 
-    /// Signs `payload` as this host's newest record and returns its sequence
-    /// number, which is the time. Other hosts learn of it by gossip.
-    fn announce(&self, payload: &[u8]) -> Result<u64> {
+    /// Signs `payload` as this host's newest announcement. Other hosts learn of
+    /// it by gossip.
+    fn announce(&self, payload: Payload) -> Result<Timestamp> {
         // Waiting would pile announcements up behind a disk that never answers.
         let Ok(home) = self.home.try_lock() else {
             bail!("an earlier announcement is still being saved");
         };
 
-        let seq = lock(&self.registry).next_seq(&self.id(), now());
-        let record = self.working_key.sign(seq, payload)?;
-        // The disk comes first. If another host could see the record before a
-        // crash lost it, this host might use the number again.
-        home.save(&record)?;
+        let announcement =
+            lock(&self.registry).next_announcement(&self.working_key, now(), payload);
+        let time = announcement.time();
+        // The disk comes first. If another host could see the announcement
+        // before a crash lost it, this host might use the time again.
+        home.save(&announcement)?;
         ensure!(
-            lock(&self.registry).merge(record),
-            "the band had a later record of this host than its own disk; announce again"
+            lock(&self.registry).merge(announcement),
+            "the band had a later announcement of this host than its own disk; announce again"
         );
 
-        Ok(seq)
+        Ok(time)
     }
 
     /// Counts off this host's ticks: at each, it shows that it is up and looks
     /// for hosts that have gone quiet.
     async fn keep_time(self: Arc<Self>) {
-        let mut ticks = interval(self.sync_every);
+        let mut ticks = interval(self.sync_every.duration());
         // A host that was frozen must not count the ticks it missed.
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -248,7 +256,7 @@ impl Daemon {
         let mut heart = lock(&self.heart);
         let mut registry = lock(&self.registry);
 
-        if heart.is_superseded(&self.working_key, &registry) {
+        if heart.is_superseded(&registry) {
             log(format_args!(
                 "the band had a later session of this host, so its clock \
                  was wrong, now or before. If this keeps happening, another \
@@ -256,7 +264,7 @@ impl Daemon {
             ));
         }
 
-        heart.beat(&self.working_key, &mut registry, now(), rand::random());
+        heart.beat(&mut registry, now(), secret());
     }
 
     /// Dials a host that has gone quiet, to tell one that has died from one
@@ -287,7 +295,7 @@ impl Daemon {
             rounds.tick().await;
             self.log_changes(&mut seen);
 
-            if lock(&self.heart).is_superseded(&self.working_key, &lock(&self.registry)) {
+            if lock(&self.heart).is_superseded(&lock(&self.registry)) {
                 self.beat();
             }
 
@@ -361,12 +369,7 @@ impl Daemon {
 
     /// Tells the band that this host is going, so that nobody waits for it.
     async fn leave(self: &Arc<Self>) {
-        lock(&self.heart).leave(
-            &self.working_key,
-            &mut lock(&self.registry),
-            now(),
-            rand::random(),
-        );
+        lock(&self.heart).leave(&mut lock(&self.registry), now(), secret());
         // A host that finds all others silent may itself be the one that was
         // cut off, and be back by now.
         let preferred = [Liveness::Alive, Liveness::Unknown, Liveness::Silent];
@@ -389,7 +392,7 @@ impl Daemon {
     /// at a random moment, which spreads heartbeats fast.
     async fn gossip(self: Arc<Self>, peer: Member) {
         // On average this host then starts one sync in every `sync_every`.
-        let cycle = self.sync_every * self.peers().count() as u32;
+        let cycle = self.sync_every.duration() * self.peers().count() as u32;
         sleep(cycle.mul_f64(rand::random())).await;
         let mut turns = interval(cycle);
         turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -570,13 +573,16 @@ impl Daemon {
 
         let answer = match name.trim_end() {
             "rollcall" => self.call_roll(&mut write).await,
-            "announce" => {
-                let daemon = self.clone();
+            "announce" => match Payload::new(input) {
+                Ok(payload) => {
+                    let daemon = self.clone();
 
-                tokio::task::spawn_blocking(move || daemon.announce(&input))
-                    .await?
-                    .map(time_of)
-            }
+                    tokio::task::spawn_blocking(move || daemon.announce(payload))
+                        .await?
+                        .map(|time| time.to_string())
+                }
+                Err(e) => Err(e.into()),
+            },
             "members" => {
                 write.write_all(self.list_members().as_bytes()).await?;
                 Ok(String::new())
@@ -591,21 +597,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// One line for each member. Payloads are escaped, so that no host can
-    /// forge another's line.
+    /// One line for each member. A payload prints escaped, so no host can forge
+    /// another's line.
     fn list_members(&self) -> String {
         let registry = lock(&self.registry);
 
         registry
             .iter()
-            .map(|(id, record)| {
+            .map(|(id, announcement)| {
                 let liveness = registry.liveness(id);
 
-                match record {
-                    Some(record) => format!(
+                match announcement {
+                    Some(announcement) => format!(
                         "{id} {liveness} {} {}\n",
-                        time_of(record.version().seq()),
-                        record.payload().escape_ascii()
+                        announcement.time(),
+                        announcement.payload()
                     ),
                     None => format!("{id} {liveness} -\n"),
                 }
@@ -650,32 +656,12 @@ impl Daemon {
     }
 }
 
-/// Milliseconds since 1970, or 0 if the clock is set before that. Only a hint:
-/// nothing goes wrong for long if the clock is off.
-fn now() -> u64 {
-    UNIX_EPOCH
-        .elapsed()
-        .map_or(0, |time| time.as_millis() as u64)
+fn now() -> WallTime {
+    SystemTime::now().into()
 }
 
-/// Prints a sequence number as the time it stands for, at a fixed width. Its
-/// author may have signed any number, and one too great for a date stays one.
-fn time_of(seq: u64) -> String {
-    let nanoseconds = i128::from(seq) * 1_000_000;
-
-    match OffsetDateTime::from_unix_timestamp_nanos(nanoseconds) {
-        Ok(time) => format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            time.year(),
-            u8::from(time.month()),
-            time.day(),
-            time.hour(),
-            time.minute(),
-            time.second(),
-            time.millisecond()
-        ),
-        Err(_) => seq.to_string(),
-    }
+fn secret() -> Secret {
+    Secret::from_random(rand::random())
 }
 
 async fn in_time<T>(

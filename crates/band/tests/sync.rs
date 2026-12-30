@@ -2,13 +2,16 @@
 //! cut short, or in the hands of someone hostile.
 
 use std::{
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use anyhow::Result;
 use band::sync::{ALPN, exchange, lock};
-use band_core::{Heart, Liveness, Record, Registry, WorkingKey};
+use band_core::{
+    chain::Secret, clock::WallTime, heart::Heart, identity::WorkingKey, interval::Interval,
+    liveness::Liveness, payload::Payload, record::Announcement, registry::Registry,
+};
 use proptest::{
     collection::vec,
     prelude::*,
@@ -16,19 +19,25 @@ use proptest::{
 };
 use tokio::io::{AsyncReadExt, duplex, split};
 
-static KEYS: LazyLock<[WorkingKey; 4]> =
-    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[Arc<WorkingKey>; 4]> =
+    LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
-static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
+static RECORDS: LazyLock<Vec<Announcement>> = LazyLock::new(|| {
     KEYS.iter()
-        .flat_map(|key| {
-            (1..=3).map(|seq| {
-                key.sign(seq, &[b'x'; 300])
-                    .expect("the payload is short enough")
-            })
-        })
+        .flat_map(|key| (1..=3).map(|time| announce(key, time, &[b'x'; 300])))
         .collect()
 });
+
+static EVERY: LazyLock<Interval> = LazyLock::new(|| "1".parse().expect("a second"));
+
+fn announce(key: &WorkingKey, time: u64, payload: &'static [u8]) -> Announcement {
+    let payload = Payload::new(payload).expect("it is short");
+    Registry::new([key.id()]).next_announcement(key, WallTime::from_millis(time), payload)
+}
+
+fn unused() -> Secret {
+    Secret::from_random([0; 32])
+}
 
 /// What each host has shown of itself: two sessions, at every point from
 /// their start to a farewell.
@@ -37,16 +46,17 @@ static SESSIONS: LazyLock<Vec<Registry>> = LazyLock::new(|| {
 
     for key in &*KEYS {
         for number in [1, 2] {
+            let now = WallTime::from_millis(number.into());
             let mut registry = holding(&[]);
             let mut heart = open(key, &mut registry, number);
             shown.push(registry.clone());
 
             for _ in 0..3 {
-                heart.beat(key, &mut registry, number, [0; 32]);
+                heart.beat(&mut registry, now, unused());
                 shown.push(registry.clone());
             }
 
-            heart.leave(key, &mut registry, number, [0; 32]);
+            heart.leave(&mut registry, now, unused());
             shown.push(registry);
         }
     }
@@ -54,9 +64,10 @@ static SESSIONS: LazyLock<Vec<Registry>> = LazyLock::new(|| {
     shown
 });
 
-fn open(key: &WorkingKey, registry: &mut Registry, number: u64) -> Heart {
-    let every = Duration::from_secs(1);
-    Heart::open(key, registry, every, number, [number as u8; 32])
+fn open(key: &Arc<WorkingKey>, registry: &mut Registry, number: u8) -> Heart {
+    let secret = Secret::from_random([number; 32]);
+    let now = WallTime::from_millis(number.into());
+    Heart::open(key.clone(), registry, *EVERY, now, secret)
 }
 
 fn registry() -> impl Strategy<Value = Registry> {
@@ -71,8 +82,8 @@ fn registry() -> impl Strategy<Value = Registry> {
         })
 }
 
-fn holding(records: &[Record]) -> Registry {
-    let mut registry = Registry::new(KEYS.iter().map(WorkingKey::id));
+fn holding(records: &[Announcement]) -> Registry {
+    let mut registry = Registry::new(KEYS.iter().map(|key| key.id()));
 
     for record in records {
         registry.merge(record.clone());
@@ -200,8 +211,8 @@ proptest! {
 /// Something that a hostile peer can send in place of a record.
 #[derive(Clone, Debug)]
 enum Piece {
-    Genuine(Record),
-    Damaged(Record, Index, u8),
+    Genuine(Announcement),
+    Damaged(Announcement, Index, u8),
     Garbage(Vec<u8>),
 }
 
@@ -248,7 +259,7 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
             called = both(&called, &SESSIONS[0]);
 
             for _ in 0..10 {
-                called.tick(Duration::from_secs(1));
+                called.tick(*EVERY);
             }
 
             called.unanswered(&caller.id());
@@ -288,7 +299,7 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
     let mut full = empty();
 
     for key in &keys {
-        full.merge(key.sign(1, b"up").expect("a short payload"));
+        full.merge(announce(key, 1, b"up"));
     }
 
     let ten = 10

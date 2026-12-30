@@ -1,66 +1,88 @@
 //! What signs of life promise: nobody can fake one, a host that dies does not
 //! look alive for long, and one that is up is not called silent.
 
-use std::{
-    sync::{
-        LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
 };
 
 use band_core::{
-    CHAIN_LEN, Digest, Heart, HostId, Liveness, QUIET_LIMIT, Record, Registry, WorkingKey,
+    chain::{CHAIN_LEN, Secret},
+    clock::WallTime,
+    digest::Digest,
+    heart::Heart,
+    identity::{HostId, WorkingKey},
+    interval::Interval,
+    liveness::{Liveness, QUIET_LIMIT},
+    payload::Payload,
+    record::Announcement,
+    registry::Registry,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 
 const HOSTS: usize = 4;
-const EVERY: Duration = Duration::from_secs(1);
 
 /// The length of a session's version, and of a heartbeat's count and link,
 /// which end each entry of a digest.
 const HEARTBEAT_LEN: usize = 40 + 2 + 32;
 
-static KEYS: LazyLock<[WorkingKey; HOSTS]> =
-    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
+static EVERY: LazyLock<Interval> = LazyLock::new(|| seconds(1));
+
+static KEYS: LazyLock<[Arc<WorkingKey>; HOSTS]> =
+    LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
 fn id(host: usize) -> HostId {
     KEYS[host].id()
 }
 
 fn empty() -> Registry {
-    Registry::new(KEYS.iter().map(WorkingKey::id))
+    Registry::new(KEYS.iter().map(|key| key.id()))
+}
+
+fn seconds(n: u32) -> Interval {
+    Interval::from_millis(n * 1000).expect("it is in range")
+}
+
+fn announcement(key: &WorkingKey, payload: &'static str) -> Announcement {
+    let payload = Payload::new(payload).expect("it is short");
+    empty().next_announcement(key, WallTime::from_millis(1), payload)
 }
 
 /// Never gives the same one twice, as a daemon never does.
-fn secret() -> [u8; 32] {
+fn secret() -> Secret {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut secret = [0; 32];
     secret[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-    secret
+    Secret::from_random(secret)
 }
 
 /// A running host: what it knows, and its own session.
 struct Host {
-    n: usize,
     registry: Registry,
     heart: Heart,
 }
 
 impl Host {
     fn start(n: usize, now: u64) -> Self {
-        Self::start_with(n, now, EVERY, secret())
+        Self::start_with(n, now, *EVERY, secret())
     }
 
-    fn start_with(n: usize, now: u64, every: Duration, secret: [u8; 32]) -> Self {
+    fn start_with(n: usize, now: u64, every: Interval, secret: Secret) -> Self {
         let mut registry = empty();
-        let heart = Heart::open(&KEYS[n], &mut registry, every, now, secret);
-        Self { n, registry, heart }
+        let heart = Heart::open(
+            KEYS[n].clone(),
+            &mut registry,
+            every,
+            WallTime::from_millis(now),
+            secret,
+        );
+
+        Self { registry, heart }
     }
 
     fn beat(&mut self, now: u64) {
-        self.heart
-            .beat(&KEYS[self.n], &mut self.registry, now, secret());
+        let now = WallTime::from_millis(now);
+        self.heart.beat(&mut self.registry, now, secret());
     }
 
     fn beats(&mut self, count: usize) {
@@ -68,12 +90,12 @@ impl Host {
     }
 
     fn leave(&mut self) {
-        self.heart
-            .leave(&KEYS[self.n], &mut self.registry, 0, secret());
+        let now = WallTime::from_millis(0);
+        self.heart.leave(&mut self.registry, now, secret());
     }
 
     fn is_superseded(&self) -> bool {
-        self.heart.is_superseded(&KEYS[self.n], &self.registry)
+        self.heart.is_superseded(&self.registry)
     }
 }
 
@@ -103,7 +125,7 @@ fn is_not_behind(now: &Registry, before: &Registry) -> bool {
 }
 
 fn quiet_for(registry: &mut Registry, ticks: u32) -> Vec<HostId> {
-    (0..ticks).flat_map(|_| registry.tick(EVERY)).collect()
+    (0..ticks).flat_map(|_| registry.tick(*EVERY)).collect()
 }
 
 #[test]
@@ -171,7 +193,7 @@ fn a_host_is_dialed_once_when_quiet_and_silent_only_if_it_does_not_answer() {
         Liveness::Alive,
         "not quiet enough"
     );
-    assert!(registry.tick(EVERY).contains(&id(0)));
+    assert!(registry.tick(*EVERY).contains(&id(0)));
     assert_eq!(registry.liveness(&id(0)), Liveness::Alive, "not dialed yet");
 
     // It answers this time.
@@ -183,10 +205,10 @@ fn a_host_is_dialed_once_when_quiet_and_silent_only_if_it_does_not_answer() {
 
     // It starts for the first time, and this host hears so from another. That
     // could be old news, so it asks, and at once however slowly the host beats.
-    let slow = Host::start_with(0, 1, Duration::from_secs(3600), secret());
+    let slow = Host::start_with(0, 1, seconds(3600), secret());
     tell(&slow.registry, &mut registry);
     assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
-    assert_eq!(registry.tick(EVERY), [id(0)]);
+    assert_eq!(registry.tick(*EVERY), [id(0)]);
     registry.answered(&id(0));
     assert_eq!(registry.liveness(&id(0)), Liveness::Alive);
 }
@@ -198,7 +220,7 @@ fn a_host_that_starts_while_it_is_dialed_is_dialed_again() {
     tell(&Host::start(0, 1).registry, &mut registry);
     registry.unanswered(&id(0));
     assert_eq!(registry.liveness(&id(0)), Liveness::Unknown);
-    assert_eq!(registry.tick(EVERY), [id(0)]);
+    assert_eq!(registry.tick(*EVERY), [id(0)]);
     registry.unanswered(&id(0));
     assert_eq!(registry.liveness(&id(0)), Liveness::Silent);
 }
@@ -206,11 +228,11 @@ fn a_host_that_starts_while_it_is_dialed_is_dialed_again() {
 #[test]
 fn a_host_that_beats_slowly_is_given_the_time_it_asked_for() {
     for (every, limit) in [(1, 6), (30, 6), (31, 7), (3600, 720)] {
-        let subject = Host::start_with(0, 1, Duration::from_secs(every), secret());
+        let subject = Host::start_with(0, 1, seconds(every), secret());
         let mut observer = empty();
         tell(&subject.registry, &mut observer);
         observer.answered(&id(0));
-        let ticks = (1..).find(|_| observer.tick(Duration::from_secs(30)).contains(&id(0)));
+        let ticks = (1..).find(|_| observer.tick(seconds(30)).contains(&id(0)));
         assert_eq!(ticks, Some(limit), "{every} s");
     }
 }
@@ -260,7 +282,8 @@ fn a_host_whose_clock_went_back_still_gets_through() {
 /// A virtual machine that goes back to a snapshot repeats itself.
 #[test]
 fn a_host_rolled_back_within_its_session_opens_another() {
-    let [mut first, mut again] = [(); 2].map(|()| Host::start_with(0, 1, EVERY, [7; 32]));
+    let [mut first, mut again] =
+        [(); 2].map(|()| Host::start_with(0, 1, *EVERY, Secret::from_random([7; 32])));
     let mut witness = empty();
     first.beats(5);
     first.leave();
@@ -282,13 +305,9 @@ fn only_announcements_and_hosts_that_come_or_go_are_news() {
         registry.take_news()
     };
 
-    let payload = KEYS[0].sign(1, b"up").expect("a short payload");
-    assert!(is_news(&|registry| assert!(
-        registry.merge(payload.clone())
-    )));
-    assert!(!is_news(&|registry| assert!(
-        !registry.merge(payload.clone())
-    )));
+    let up = announcement(&KEYS[0], "up");
+    assert!(is_news(&|registry| assert!(registry.merge(up.clone()))));
+    assert!(!is_news(&|registry| assert!(!registry.merge(up.clone()))));
 
     let mut host = Host::start(0, 1);
     assert!(is_news(&|registry| tell(&host.registry, registry)));
@@ -402,13 +421,13 @@ proptest! {
         for observer in &up {
             let registry = &band.up[*observer].as_ref().expect("it is up").registry;
             for subject in 0..HOSTS {
-                let payload = registry.get(&id(subject)).map(Record::payload);
+                let announced = registry.announcement(&id(subject));
                 match registry.liveness(&id(subject)) {
                     Liveness::Alive => {
                         prop_assert!(band.is_up(subject));
                         // However often it restarted, its announcement is still
                         // there.
-                        prop_assert_eq!(payload, Some(&b"kept"[..]));
+                        prop_assert_eq!(announced.map(|a| a.payload().as_bytes()), Some(&b"kept"[..]));
                     }
                     // It may have come back since and died before anyone heard.
                     Liveness::Left => {
@@ -466,8 +485,7 @@ impl Band {
     /// Only the host's own announcement is on its disk.
     fn start(&mut self, n: usize) {
         let mut host = Host::start(n, Self::NOW);
-        host.registry
-            .merge(KEYS[n].sign(1, b"kept").expect("a short payload"));
+        host.registry.merge(announcement(&KEYS[n], "kept"));
         self.up[n] = Some(host);
     }
 
@@ -511,7 +529,7 @@ impl Band {
         let Some(host) = &mut self.up[n] else { return };
         host.beat(Self::NOW);
 
-        for quiet in host.registry.tick(EVERY) {
+        for quiet in host.registry.tick(*EVERY) {
             let dialed = (0..HOSTS).find(|n| id(*n) == quiet).expect("a member");
 
             if answers && up[dialed] {

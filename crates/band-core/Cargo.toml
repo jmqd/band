@@ -9,8 +9,10 @@ workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+bytes = "1"
 data-encoding = "2"
 thiserror = "2"
+time = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true

@@ -16,8 +16,10 @@ use std::{
 use anyhow::Result;
 use band::sync::{self, exchange, lock};
 use band_core::{
-    HostId, Liveness, Registry,
+    identity::HostId,
+    liveness::Liveness,
     ping::{PING, PONG},
+    registry::Registry,
 };
 use common::{Host, Running, eventually, hosts, members, stderr};
 use iroh::endpoint::Connection;

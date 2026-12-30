@@ -12,7 +12,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, ensure};
-use band_core::{Digest, HostId, Record, Registry};
+use band_core::{digest::Digest, identity::HostId, record::Record, registry::Registry};
 use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -68,7 +68,7 @@ pub async fn exchange(
                 return Ok(());
             }
 
-            let record = Record::decode(&frame)?;
+            let record = Record::decode(frame)?;
             lock(registry).merge(record);
         }
     };
