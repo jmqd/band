@@ -262,10 +262,11 @@ fn a_full_log_holds_up_nothing() {
     // Each of these gives the daemon something to complain of.
     for _ in 0..600 {
         let mut socket = UnixStream::connect(hosts[0].home.join("sock")).unwrap();
-        socket.write_all(b"\xff\n").unwrap();
+        // macOS refuses this once the daemon has hung up, so it comes first.
         socket
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
+        socket.write_all(b"\xff\n").unwrap();
         socket.read_to_end(&mut vec![]).unwrap();
     }
 

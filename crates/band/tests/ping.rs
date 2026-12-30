@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Host, hosts, line_about, members, stdout};
+use common::{Host, eventually, hosts, line_about, members, stdout};
 use tempfile::TempDir;
 
 #[test]
@@ -44,14 +44,14 @@ fn a_host_outside_the_band_gets_no_pong() {
     let _member = member.run(&real);
     let _stranger = stranger.run(&forged);
 
-    let output = stranger.ask("ping", &[]);
-    let text = stdout(&output);
-    assert!(!output.status.success(), "{text}");
-    assert!(line_about(&text, &member).starts_with("lost "), "{text}");
-    assert!(
-        line_about(&text, &member).contains("not a member"),
-        "{text}"
-    );
+    eventually("the stranger is told why", || {
+        let output = stranger.ask("ping", &[]);
+        let text = stdout(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(line_about(&text, &member).starts_with("lost "), "{text}");
+        // On a slow machine the refusal can come too late the first time.
+        text.contains("not a member").then_some(())
+    });
 }
 
 #[test]

@@ -5,7 +5,6 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
-    net::UdpSocket,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -57,19 +56,14 @@ pub fn hosts<const N: usize>(dir: &TempDir) -> [Host; N] {
     })
 }
 
-/// Returns a port that no other test gets. It is below the range that systems
-/// hand out by themselves, so nobody takes it before the daemon does.
+/// Returns a port that no other test gets, below the range that systems hand
+/// out by themselves. Trying it first would do harm: on macOS a process that
+/// another test starts at that moment can inherit the socket and keep it.
 fn free_port() -> u16 {
     static NEXT: LazyLock<AtomicU16> =
         LazyLock::new(|| AtomicU16::new(rand::random_range(10_000..25_000)));
 
-    loop {
-        let port = NEXT.fetch_add(1, Ordering::Relaxed);
-
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn members(dir: &TempDir, name: &str, hosts: &[&Host]) -> PathBuf {
