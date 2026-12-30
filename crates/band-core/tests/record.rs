@@ -7,31 +7,31 @@ use proptest::{collection::vec, prelude::*, sample::Index};
 
 static KEY: LazyLock<WorkingKey> = LazyLock::new(|| WorkingKey::from_seed(&[7; 32]));
 
-fn value() -> impl Strategy<Value = Vec<u8>> {
-    vec(any::<u8>(), 0..=Record::MAX_VALUE_LEN)
+fn payload() -> impl Strategy<Value = Vec<u8>> {
+    vec(any::<u8>(), 0..=Record::MAX_PAYLOAD_LEN)
 }
 
 proptest! {
     #[test]
-    fn a_record_arrives_as_its_author_signed_it(seq: u64, value in value()) {
-        let sent = KEY.sign(seq, &value).unwrap();
+    fn a_record_arrives_as_its_author_signed_it(seq: u64, payload in payload()) {
+        let sent = KEY.sign(seq, &payload).unwrap();
         let received = Record::decode(sent.as_bytes()).unwrap();
 
         prop_assert_eq!(received.author(), KEY.id());
         prop_assert_eq!(received.version(), sent.version());
         prop_assert_eq!(received.version().seq(), seq);
-        prop_assert_eq!(received.value(), value);
+        prop_assert_eq!(received.payload(), payload);
         prop_assert_eq!(received.as_bytes(), sent.as_bytes());
     }
 
     #[test]
     fn a_record_with_any_bit_changed_is_refused(
         seq: u64,
-        value in value(),
+        payload in payload(),
         at: Index,
         bit in 0..8u32,
     ) {
-        let mut bytes = KEY.sign(seq, &value).unwrap().as_bytes().to_vec();
+        let mut bytes = KEY.sign(seq, &payload).unwrap().as_bytes().to_vec();
         let at = at.index(bytes.len());
         bytes[at] ^= 1u8 << bit;
         prop_assert!(Record::decode(&bytes).is_err());
@@ -39,11 +39,11 @@ proptest! {
 
     #[test]
     fn a_record_cut_short_or_added_to_is_refused(
-        value in value(),
+        payload in payload(),
         cut: Index,
         extra in vec(any::<u8>(), 1..64),
     ) {
-        let bytes = KEY.sign(1, &value).unwrap().as_bytes().to_vec();
+        let bytes = KEY.sign(1, &payload).unwrap().as_bytes().to_vec();
         prop_assert!(Record::decode(&bytes[..cut.index(bytes.len())]).is_err());
         prop_assert!(Record::decode(&[bytes, extra].concat()).is_err());
     }
@@ -56,13 +56,13 @@ proptest! {
 }
 
 #[test]
-fn a_value_over_the_limit_cannot_be_signed() {
-    let longest = [0; Record::MAX_VALUE_LEN];
+fn a_payload_over_the_limit_cannot_be_signed() {
+    let longest = [0; Record::MAX_PAYLOAD_LEN];
     assert_eq!(
         KEY.sign(1, &longest).unwrap().as_bytes().len(),
         Record::MAX_LEN
     );
-    assert!(KEY.sign(1, &[0; Record::MAX_VALUE_LEN + 1]).is_err());
+    assert!(KEY.sign(1, &[0; Record::MAX_PAYLOAD_LEN + 1]).is_err());
 }
 
 #[test]

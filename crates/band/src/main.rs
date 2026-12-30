@@ -58,10 +58,10 @@ enum Command {
     Announce {
         #[command(flatten)]
         home: HomeArg,
-        value: String,
+        payload: String,
     },
     /// List what the local daemon knows of every member: its ID, then
-    /// `alive`, `silent`, `left` or `unknown`, then the time and value of its
+    /// `alive`, `silent`, `left` or `unknown`, then the time and payload of its
     /// last announcement, or `-` if none has arrived. Hosts judge for
     /// themselves who is alive, and can be wrong. The time is by the host's own
     /// clock.
@@ -111,8 +111,8 @@ async fn run(command: Command) -> Result<()> {
         Command::Rollcall(home) => {
             writeln!(out, "{}", ask(home, "rollcall", b"").await?)?;
         }
-        Command::Announce { home, value } => {
-            writeln!(out, "{}", ask(home, "announce", value.as_bytes()).await?)?;
+        Command::Announce { home, payload } => {
+            writeln!(out, "{}", ask(home, "announce", payload.as_bytes()).await?)?;
         }
         Command::Members(home) => drop(ask(home, "members", b"").await?),
     }

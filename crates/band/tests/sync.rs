@@ -24,7 +24,7 @@ static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
         .flat_map(|key| {
             (1..=3).map(|seq| {
                 key.sign(seq, &[b'x'; 300])
-                    .expect("the value is short enough")
+                    .expect("the payload is short enough")
             })
         })
         .collect()
@@ -288,7 +288,7 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
     let mut full = empty();
 
     for key in &keys {
-        full.merge(key.sign(1, b"up").expect("a short value"));
+        full.merge(key.sign(1, b"up").expect("a short payload"));
     }
 
     let ten = 10

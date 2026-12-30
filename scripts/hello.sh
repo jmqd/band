@@ -1,6 +1,6 @@
 #!/bin/sh
-# Starts a band of daemons on this machine, announces a value on the last
-# host, stops that host, and shows that the others still know the value.
+# Starts a band of daemons on this machine, announces 'hello' on the last
+# host, stops that host, and shows that the others still know it.
 #
 # Builds band, then writes keys, logs and a members file to a new temporary
 # directory. The daemons listen only on 127.0.0.1 and stop when the script
@@ -99,7 +99,7 @@ wait_known() {
 	tries=0
 	until "$BAND" members --home "$DIR/1" | grep -q ' hello$'; do
 		tries=$((tries + 1))
-		[ "$tries" -le 300 ] || err "the record did not arrive within 30 s"
+		[ "$tries" -le 300 ] || err "the announcement did not arrive within 30 s"
 		sleep 0.1
 	done
 }

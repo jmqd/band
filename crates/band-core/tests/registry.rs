@@ -15,7 +15,7 @@ const SEQS: u64 = 4;
 static KEYS: LazyLock<[WorkingKey; HOSTS]> =
     LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
-/// Records of every host, with two different values for each number: the
+/// Records of every host, with two different payloads for each number: the
 /// second stands for a host that reuses a number.
 static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
     KEYS.iter()
@@ -25,9 +25,9 @@ static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
         .collect()
 });
 
-fn sign(key: &WorkingKey, seq: u64, value: &str) -> Record {
-    key.sign(seq, value.as_bytes())
-        .expect("the value is short enough")
+fn sign(key: &WorkingKey, seq: u64, payload: &str) -> Record {
+    key.sign(seq, payload.as_bytes())
+        .expect("the payload is short enough")
 }
 
 fn empty() -> Registry {
@@ -207,9 +207,9 @@ impl Band {
             Step::Announce { host, now } => {
                 let key = &KEYS[host];
                 let host = &mut self.hosts[host];
-                // The value is unique, so a reused number is a real conflict.
-                let value = self.announced.len().to_string();
-                let record = sign(key, host.registry.next_seq(&key.id(), now), &value);
+                // The payload is unique, so a reused number is a real conflict.
+                let payload = self.announced.len().to_string();
+                let record = sign(key, host.registry.next_seq(&key.id(), now), &payload);
                 host.disk = Some(record.clone());
                 host.registry.merge(record.clone());
                 self.announced.push(record);

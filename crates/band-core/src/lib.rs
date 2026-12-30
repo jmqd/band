@@ -10,7 +10,7 @@ mod registry;
 
 pub use liveness::{CHAIN_LEN, Heart, Heartbeat, Liveness, QUIET_LIMIT};
 pub use record::{
-    HostId, Kind, ParseHostIdError, Record, RecordError, ValueTooLong, Version, WorkingKey,
+    HostId, Kind, ParseHostIdError, PayloadTooLong, Record, RecordError, Version, WorkingKey,
 };
 pub use registry::{Digest, DigestError, Registry};
 

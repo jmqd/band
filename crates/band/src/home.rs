@@ -151,8 +151,8 @@ impl LockedHome {
         let record = Record::decode(&bytes)
             .with_context(|| format!("{} does not hold a valid record", path.display()))?;
         ensure!(
-            record.kind() == Kind::Value,
-            "{} holds the start of a session, not an announced value",
+            record.kind() == Kind::Announcement,
+            "{} holds the start of a session, not an announcement",
             path.display()
         );
 

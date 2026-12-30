@@ -19,8 +19,8 @@ static KEYS: LazyLock<[WorkingKey; 3]> =
 
 /// What the peer has to work with.
 struct Genuine {
-    /// Two values and two sessions of each of the first two hosts, which are
-    /// members, and of the third, which is not.
+    /// Two announcements and two sessions of each of the first two hosts, which
+    /// are members, and of the third, which is not.
     records: Vec<Record>,
     /// Encoded digests of each host, taken after each of its heartbeats. Every
     /// heartbeat ever sent is in one of them.
@@ -32,7 +32,7 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
 
     for key in &*KEYS {
         for seq in [1, 2] {
-            records.push(key.sign(seq, b"value").expect("a short value"));
+            records.push(key.sign(seq, b"payload").expect("a short payload"));
             let mut host = Registry::new([key.id()]);
             let every = Duration::from_secs(1);
             let mut heart = Heart::open(key, &mut host, every, seq, [seq as u8; 32]);

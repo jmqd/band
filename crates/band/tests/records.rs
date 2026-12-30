@@ -71,11 +71,11 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
                         break;
                     }
 
-                    let value = format!("life-{life}-value-{n}");
-                    let output = author.ask("announce", &[&value]);
+                    let payload = format!("life-{life}-payload-{n}");
+                    let output = author.ask("announce", &[&payload]);
 
                     if output.status.success() {
-                        confirmed.push((stdout(&output).trim().to_owned(), value));
+                        confirmed.push((stdout(&output).trim().to_owned(), payload));
                     }
                 }
             });
@@ -92,12 +92,12 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
 
         let _running = author.run(&members);
         let own = author.record_of(author);
-        let (time, value) = own.split_once(' ').expect("it has announced");
+        let (time, payload) = own.split_once(' ').expect("it has announced");
         // One announcement may have reached the disk without being confirmed.
         assert!(time >= last.as_str(), "{time} after {last}");
 
         if time == last {
-            assert_eq!(value, confirmed.last().unwrap().1);
+            assert_eq!(payload, confirmed.last().unwrap().1);
         }
 
         last = time.to_owned();
@@ -212,14 +212,14 @@ fn a_second_daemon_cannot_share_a_home() {
 }
 
 #[test]
-fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
+fn a_payload_is_printed_on_one_line_and_refused_when_too_long() {
     let dir = TempDir::new().unwrap();
     let [host]: [Host; 1] = hosts(&dir);
     let members = members(&dir, "members", &[&host]);
     let _running = host.run(&members);
 
     host.announce("two\nlines");
-    assert_eq!(host.value_of(&host), r"two\nlines");
+    assert_eq!(host.payload_of(&host), r"two\nlines");
 
     let longest = "x".repeat(1024);
     host.announce(&longest);
@@ -231,7 +231,7 @@ fn a_value_is_printed_on_one_line_and_refused_when_too_long() {
         assert!(stderr(&output).contains(&expected), "{output:?}");
     }
 
-    assert_eq!(host.value_of(&host), longest);
+    assert_eq!(host.payload_of(&host), longest);
 }
 
 #[test]
@@ -248,8 +248,8 @@ fn a_stalled_disk_holds_up_nothing_but_announcing() {
     let made = Command::new("mkfifo").arg(&draft).status().unwrap();
     assert!(made.success());
     // One of these waits for the disk, and the other is turned away.
-    let mut announcements = ["never", "nor I"].map(|value| {
-        let mut announcement = hosts[0].command("announce", &[value]);
+    let mut announcements = ["never", "nor I"].map(|payload| {
+        let mut announcement = hosts[0].command("announce", &[payload]);
         announcement.stderr(Stdio::null()).spawn().unwrap()
     });
     let refused = eventually("one announcement is turned away", || {

@@ -23,8 +23,8 @@ fn a_record_in_format_0_can_still_be_read() {
     let record = Record::decode(RECORD).unwrap();
     assert_eq!(record.author().to_string(), AUTHOR);
     assert_eq!(record.version().seq(), SEQ);
-    assert_eq!(record.kind(), Kind::Value);
-    assert_eq!(record.value(), b"up");
+    assert_eq!(record.kind(), Kind::Announcement);
+    assert_eq!(record.payload(), b"up");
 }
 
 /// Python's hashlib gave every hash here.
@@ -35,19 +35,19 @@ fn a_session_in_format_0_can_still_be_read() {
     assert_eq!(session.version().seq(), SEQ);
     assert_eq!(session.kind(), Kind::Session);
     let anchor = "771a85829b2148c912880ee6edf2bcd62e6617b478524ef346b911ab1da83b45";
-    assert_eq!(hex(session.value()), format!("{anchor}{:08x}", 30_000));
+    assert_eq!(hex(session.payload()), format!("{anchor}{:08x}", 30_000));
 }
 
 #[test]
 fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
-    let value = Record::decode(RECORD).unwrap();
+    let announcement = Record::decode(RECORD).unwrap();
     let session = Record::decode(SESSION).unwrap();
-    let author = value.author();
+    let author = announcement.author();
     let sha256_of_up = "75a288c0d6898c5f7b054590845978a82a3ad79fcce3d43ff68a7501e5a91ee9";
-    let value_only = format!("{AUTHOR}{SEQ:016x}{sha256_of_up}{:0148}", 0);
+    let announcement_only = format!("{AUTHOR}{SEQ:016x}{sha256_of_up}{:0148}", 0);
     let mut registry = Registry::new([author]);
-    registry.merge(value);
-    assert_eq!(hex(&registry.digest().encode()), value_only);
+    registry.merge(announcement);
+    assert_eq!(hex(&registry.digest().encode()), announcement_only);
 
     let key = WorkingKey::from_seed(&[7; 32]);
     let every = Duration::from_secs(30);

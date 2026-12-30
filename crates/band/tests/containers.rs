@@ -115,19 +115,19 @@ impl Host {
 
     /// Returns the record's time, which sorts as text, if the daemon confirmed
     /// it.
-    fn try_announce(&self, value: &str) -> Option<String> {
-        let output = self.band(&["announce", value]);
+    fn try_announce(&self, payload: &str) -> Option<String> {
+        let output = self.band(&["announce", payload]);
         let time = String::from_utf8(output.stdout).expect("output is text");
 
         output.status.success().then(|| time.trim().to_owned())
     }
 
-    fn announce(&self, value: &str) {
-        eventually("an announcement succeeds", || self.try_announce(value));
+    fn announce(&self, payload: &str) {
+        eventually("an announcement succeeds", || self.try_announce(payload));
     }
 
     /// What this host makes of `about`: whether it is up, and then
-    /// `<time> <value>`, or `-` if it has no record. `None` if the daemon
+    /// `<time> <payload>`, or `-` if it has no record. `None` if the daemon
     /// does not answer or `about` is not in its band.
     fn view_of(&self, about: &Host) -> Option<(String, String)> {
         let output = self.band(&["members"]);
@@ -142,11 +142,13 @@ impl Host {
         Some(self.view_of(about)?.1)
     }
 
-    /// The value alone, or `-`.
-    fn value_of(&self, about: &Host) -> Option<String> {
+    /// The payload alone, or `-`.
+    fn payload_of(&self, about: &Host) -> Option<String> {
         let record = self.record_of(about)?;
-        let value = record.split_once(' ').map(|(_, value)| value.to_owned());
-        Some(value.unwrap_or(record))
+        let payload = record
+            .split_once(' ')
+            .map(|(_, payload)| payload.to_owned());
+        Some(payload.unwrap_or(record))
     }
 
     fn eventually_sees(&self, about: &Host, expected: &str) {
@@ -157,7 +159,7 @@ impl Host {
 
     fn eventually_knows(&self, about: &Host, expected: &str) {
         eventually(&format!("{} learns {expected:?}", self.address), || {
-            (self.value_of(about)? == expected).then_some(())
+            (self.payload_of(about)? == expected).then_some(())
         });
     }
 
@@ -301,7 +303,7 @@ fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
 
     for host in [c, d] {
         host.eventually_knows(e, "other side");
-        assert_eq!(host.value_of(a).as_deref(), Some("before"));
+        assert_eq!(host.payload_of(a).as_deref(), Some("before"));
     }
 
     assert_eq!(a.record_of(e).as_deref(), Some("-"));
@@ -367,8 +369,8 @@ fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_has_left() {
     }
 }
 
-/// Each start opens a new session. That must not make a value from an old
-/// backup look newer than what the host announced since.
+/// Each start opens a new session. That must not make an announcement from an
+/// old backup look newer than what the host announced since.
 #[test]
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
@@ -394,7 +396,7 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
         restored.kill();
         restored.boot();
         restored.eventually_sees(restored, "alive");
-        assert_eq!(restored.value_of(restored).as_deref(), Some("old"));
+        assert_eq!(restored.payload_of(restored).as_deref(), Some("old"));
     }
 
     first.eventually_sees(restored, "silent");
@@ -439,7 +441,7 @@ fn a_bad_network_slows_news_but_does_not_stop_it() {
 
     for (n, host) in band.hosts.iter().enumerate() {
         host.announce(&format!("host {n}"));
-        // The largest value takes the most packets.
+        // The largest payload takes the most packets.
         host.announce(&"x".repeat(1024));
     }
 
@@ -523,8 +525,10 @@ impl Machine {
         });
     }
 
-    fn assert_saved(&self, value: &str) {
-        self.sh(&format!("grep --quiet --text '{value}' /disk/band/record"));
+    fn assert_saved(&self, payload: &str) {
+        self.sh(&format!(
+            "grep --quiet --text '{payload}' /disk/band/record"
+        ));
     }
 }
 
@@ -544,10 +548,10 @@ fn a_power_cut_loses_no_key_and_no_confirmed_record() {
 
     for n in 1..=8 {
         machine.boot();
-        let announce = format!("band announce --home /disk/band value-{n}");
+        let announce = format!("band announce --home /disk/band payload-{n}");
         machine.sh(&announce);
         machine.cut_power();
-        machine.assert_saved(&format!("value-{n}"));
+        machine.assert_saved(&format!("payload-{n}"));
     }
 }
 
@@ -572,9 +576,9 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
 
     machine.boot();
 
-    for value in ["older", "newer"] {
+    for payload in ["older", "newer"] {
         machine.sh(&format!(
-            "band announce --home /disk/band {value}; cp /disk/band/record /{value}"
+            "band announce --home /disk/band {payload}; cp /disk/band/record /{payload}"
         ));
     }
 
@@ -660,7 +664,7 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
     assert_eq!(impostor.record_of(first).as_deref(), Some("-"));
 
     for host in [first, second] {
-        assert_eq!(host.value_of(genuine).as_deref(), Some("genuine"));
+        assert_eq!(host.payload_of(genuine).as_deref(), Some("genuine"));
         assert_eq!(host.record_of(impostor), None);
     }
 }
@@ -696,12 +700,12 @@ fn a_band_survives_random_harm() {
                 down.remove(&n);
             }
             0..5 => {
-                let value = format!("step {step}");
+                let payload = format!("step {step}");
 
                 // The daemon may still be starting, so this can fail.
-                if let Some(time) = host.try_announce(&value) {
+                if let Some(time) = host.try_announce(&payload) {
                     assert!(time > confirmed[n].0, "{time} was given out twice");
-                    confirmed[n] = (time, value);
+                    confirmed[n] = (time, payload);
                 }
             }
             5 => {
@@ -732,11 +736,11 @@ fn a_band_survives_random_harm() {
         host.degrade("delay 0ms");
     }
 
-    for (author, (time, value)) in band.hosts.iter().zip(&confirmed) {
+    for (author, (time, payload)) in band.hosts.iter().zip(&confirmed) {
         let own = eventually("the author is up", || author.record_of(author));
 
         if !time.is_empty() {
-            assert_eq!(own, format!("{time} {value}"));
+            assert_eq!(own, format!("{time} {payload}"));
         }
 
         for host in &band.hosts {

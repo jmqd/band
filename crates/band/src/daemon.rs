@@ -205,16 +205,16 @@ impl Daemon {
         self.members.iter().filter(|member| member.id != self.id())
     }
 
-    /// Signs `value` as this host's newest record and returns its sequence
+    /// Signs `payload` as this host's newest record and returns its sequence
     /// number, which is the time. Other hosts learn of it by gossip.
-    fn announce(&self, value: &[u8]) -> Result<u64> {
+    fn announce(&self, payload: &[u8]) -> Result<u64> {
         // Waiting would pile announcements up behind a disk that never answers.
         let Ok(home) = self.home.try_lock() else {
             bail!("an earlier announcement is still being saved");
         };
 
         let seq = lock(&self.registry).next_seq(&self.id(), now());
-        let record = self.working_key.sign(seq, value)?;
+        let record = self.working_key.sign(seq, payload)?;
         // The disk comes first. If another host could see the record before a
         // crash lost it, this host might use the number again.
         home.save(&record)?;
@@ -591,8 +591,8 @@ impl Daemon {
         Ok(())
     }
 
-    /// One line for each member. Values are escaped, so that no host can forge
-    /// another's line.
+    /// One line for each member. Payloads are escaped, so that no host can
+    /// forge another's line.
     fn list_members(&self) -> String {
         let registry = lock(&self.registry);
 
@@ -605,7 +605,7 @@ impl Daemon {
                     Some(record) => format!(
                         "{id} {liveness} {} {}\n",
                         time_of(record.version().seq()),
-                        record.value().escape_ascii()
+                        record.payload().escape_ascii()
                     ),
                     None => format!("{id} {liveness} -\n"),
                 }

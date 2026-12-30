@@ -74,7 +74,7 @@ impl Opening {
 
     pub(crate) fn of(session: &Record) -> Self {
         const FITS: &str = "a session record holds an opening";
-        let (anchor, every) = session.value().split_first_chunk().expect(FITS);
+        let (anchor, every) = session.payload().split_first_chunk().expect(FITS);
 
         Self {
             anchor: Link(*anchor),

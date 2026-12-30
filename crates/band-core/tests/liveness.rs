@@ -275,17 +275,19 @@ fn a_host_rolled_back_within_its_session_opens_another() {
 }
 
 #[test]
-fn only_values_and_hosts_that_come_or_go_are_news() {
+fn only_announcements_and_hosts_that_come_or_go_are_news() {
     let mut registry = empty();
     let mut is_news = |change: &dyn Fn(&mut Registry)| {
         change(&mut registry);
         registry.take_news()
     };
 
-    let value = KEYS[0].sign(1, b"up").expect("a short value");
-    assert!(is_news(&|registry| assert!(registry.merge(value.clone()))));
+    let payload = KEYS[0].sign(1, b"up").expect("a short payload");
+    assert!(is_news(&|registry| assert!(
+        registry.merge(payload.clone())
+    )));
     assert!(!is_news(&|registry| assert!(
-        !registry.merge(value.clone())
+        !registry.merge(payload.clone())
     )));
 
     let mut host = Host::start(0, 1);
@@ -379,7 +381,7 @@ proptest! {
     }
 
     #[test]
-    fn a_band_learns_who_is_up_and_keeps_every_value(steps in vec(step(), 0..150)) {
+    fn a_band_learns_who_is_up_and_keeps_every_announcement(steps in vec(step(), 0..150)) {
         let mut band = Band::new();
         for step in steps {
             band.take(step)?;
@@ -400,12 +402,13 @@ proptest! {
         for observer in &up {
             let registry = &band.up[*observer].as_ref().expect("it is up").registry;
             for subject in 0..HOSTS {
-                let value = registry.get(&id(subject)).map(Record::value);
+                let payload = registry.get(&id(subject)).map(Record::payload);
                 match registry.liveness(&id(subject)) {
                     Liveness::Alive => {
                         prop_assert!(band.is_up(subject));
-                        // However often it restarted, its value is still there.
-                        prop_assert_eq!(value, Some(&b"kept"[..]));
+                        // However often it restarted, its announcement is still
+                        // there.
+                        prop_assert_eq!(payload, Some(&b"kept"[..]));
                     }
                     // It may have come back since and died before anyone heard.
                     Liveness::Left => {
@@ -460,11 +463,11 @@ impl Band {
         band
     }
 
-    /// Only the host's own value is on its disk.
+    /// Only the host's own announcement is on its disk.
     fn start(&mut self, n: usize) {
         let mut host = Host::start(n, Self::NOW);
         host.registry
-            .merge(KEYS[n].sign(1, b"kept").expect("a short value"));
+            .merge(KEYS[n].sign(1, b"kept").expect("a short payload"));
         self.up[n] = Some(host);
     }
 
