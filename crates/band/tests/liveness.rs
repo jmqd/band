@@ -321,12 +321,19 @@ fn a_host_whose_session_is_not_the_latest_does_not_wait_to_open_another() {
     let real = members(&dir, "members", &[&host, &witness]);
     let other = members(&dir, "other", &[&copy, &witness]);
 
+    let log = dir.path().join("log");
+
     let _witness = Running::start(&mut witness.daemon_every(NEVER, &real));
-    let _host = Running::start(&mut host.daemon_every(NEVER, &real));
+    let mut daemon = host.daemon_every(NEVER, &real);
+    let _host = Running::start(daemon.stderr(File::create(&log).unwrap()));
     Running::start(&mut copy.daemon_every(NEVER, &other)).stops();
-    witness.eventually_sees(&host, "left");
-    // This makes it sync with the witness, which tells it of the other session.
+    // This makes it sync with the witness, which tells it of the other session,
+    // unless they have synced since anyway.
     host.publish("still here");
+    eventually("the host learns of the other session", || {
+        let log = fs::read_to_string(&log).unwrap();
+        log.contains("a later session of this host").then_some(())
+    });
     witness.eventually_sees(&host, "alive");
 }
 
