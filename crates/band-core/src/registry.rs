@@ -2,89 +2,254 @@
 //!
 //! # State
 //!
-//! For each member, the greatest record seen so far, or none.
+//! For each member: the greatest value record seen so far, the greatest
+//! session record and the latest heartbeat in that session, and a guess at
+//! whether the member is up.
 //!
 //! # Steps
 //!
-//! [`Registry::merge`] is the only one. It keeps the greater of two records.
-//! Two hosts sync by swapping a [`Digest`] each and merging what
-//! [`Registry::missing_from`] says the other lacks.
+//! [`Registry::merge`] keeps the greater of two records of the same kind, and
+//! [`Registry::hear`] keeps the later of two heartbeats. Two hosts sync by
+//! swapping a [`Digest`] each, merging what [`Registry::missing_from`] says the
+//! other lacks, and hearing the heartbeats in the other's digest.
 //!
 //! # Guarantees
 //!
 //! - Every record held was signed by its author, and its author is a member.
-//! - What a registry holds for an author never goes back to a lesser version.
-//!   A daemon that restarts begins with a new registry, which holds only the
-//!   host's own record.
+//! - What a registry holds for an author never goes back to a lesser version
+//!   or an earlier heartbeat. A daemon that restarts begins with a new
+//!   registry, which holds only the host's own value record.
 //! - Merging is idempotent, commutative and associative. Records may therefore
 //!   be lost, repeated, delayed or reordered, and hosts that have received the
 //!   same records still hold the same registry.
 //! - After a complete sync, both hosts hold the greater record of the two for
-//!   every author.
+//!   every author and kind, and the later heartbeat.
+//! - A session never touches a value record, so a host that restarts cannot
+//!   replace what it has published.
 //!
 //! `proofs/` proves these over a model of this file, except that authors are
-//! members and that signatures hold. The model takes both for granted.
+//! members, that signatures hold and that nobody can invert a hash. The model
+//! takes those for granted.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::record::{HostId, Record, Version};
+use crate::{
+    liveness::{Heartbeat, Liveness, Token, Watch},
+    record::{HostId, Kind, Record, Version},
+};
 
 #[derive(Clone, Debug)]
-pub struct Registry(BTreeMap<HostId, Option<Record>>);
+pub struct Registry {
+    members: BTreeMap<HostId, Member>,
+    news: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    value: Option<Record>,
+    session: Option<Session>,
+    watch: Watch,
+}
+
+#[derive(Clone, Debug)]
+struct Session {
+    record: Record,
+    latest: Heartbeat,
+}
+
+impl Member {
+    fn held(&self) -> Held {
+        Held {
+            value: self.value.as_ref().map(Record::version),
+            heartbeat: self.session.as_ref().map(|session| session.latest),
+        }
+    }
+
+    fn liveness(&self) -> Liveness {
+        match &self.session {
+            Some(session) if session.latest.is_farewell() => Liveness::Left,
+            _ => self.watch.verdict(),
+        }
+    }
+}
 
 impl Registry {
     /// Starts with every member known and nothing heard from any of them.
     pub fn new(members: impl IntoIterator<Item = HostId>) -> Self {
-        Self(members.into_iter().map(|id| (id, None)).collect())
+        let unheard = Member {
+            value: None,
+            session: None,
+            watch: Watch::new(),
+        };
+
+        Self {
+            members: members
+                .into_iter()
+                .map(|id| (id, unheard.clone()))
+                .collect(),
+            news: 0,
+        }
     }
 
     /// Keeps `record` if its author is a member and it is greater than the one
     /// held. Otherwise changes nothing and returns false.
     pub fn merge(&mut self, record: Record) -> bool {
-        self.0
-            .get_mut(&record.author())
-            .is_some_and(|held| keep_greater(held, record))
+        let Some(member) = self.members.get_mut(&record.author()) else {
+            return false;
+        };
+
+        match record.kind() {
+            Kind::Value => {
+                let kept = keep_greater(&mut member.value, record);
+                self.news += u64::from(kept);
+                kept
+            }
+            Kind::Session => {
+                let held = member.held().session();
+
+                if !is_news(&record, held) {
+                    return false;
+                }
+
+                // A host known to be up has only renewed its session, and
+                // that can wait for the next regular sync.
+                self.news += u64::from(member.liveness() != Liveness::Alive);
+
+                // A first session may be long over. One that replaces another
+                // shows that the host was up since.
+                if held.is_some() {
+                    member.watch.alive();
+                }
+
+                member.session = Some(Session {
+                    latest: Heartbeat::anchor(&record),
+                    record,
+                });
+                true
+            }
+        }
     }
 
-    /// The sequence number for the next record that `id` publishes.
+    /// Takes in a sign of life of `id`, unless it is old, false or from a
+    /// session that this host does not hold.
+    pub fn hear(&mut self, id: &HostId, heartbeat: &Heartbeat) {
+        let Some(member) = self.members.get_mut(id) else {
+            return;
+        };
+
+        let Some(session) = &mut member.session else {
+            return;
+        };
+
+        if !heartbeat.follows(&session.latest) {
+            return;
+        }
+
+        // The first token heard only says how far the session had come, and
+        // the host may have died since. A later one shows that it went on.
+        if session.latest.count > 0 {
+            member.watch.alive();
+        }
+
+        self.news += u64::from(heartbeat.is_farewell());
+        session.latest = *heartbeat;
+    }
+
+    /// Takes in every sign of life in another host's digest.
+    pub fn hear_all(&mut self, digest: &Digest) {
+        for (id, held) in &digest.0 {
+            if let Some(heartbeat) = &held.heartbeat {
+                self.hear(id, heartbeat);
+            }
+        }
+    }
+
+    /// Notes that `id` has just been at the other end of a connection.
+    pub fn met(&mut self, id: &HostId) {
+        if let Some(member) = self.members.get_mut(id) {
+            member.watch.alive();
+        }
+    }
+
+    /// Notes that `id` did not answer when dialed.
+    pub fn unanswered(&mut self, id: &HostId) {
+        if let Some(member) = self.members.get_mut(id) {
+            member.watch.unanswered();
+        }
+    }
+
+    /// Lets one tick pass, and returns the members that have now been quiet
+    /// for long enough to dial.
+    pub fn tick(&mut self) -> Vec<HostId> {
+        let mut quiet = vec![];
+
+        for (id, member) in &mut self.members {
+            if member.watch.tick() && member.liveness() != Liveness::Left {
+                quiet.push(*id);
+            }
+        }
+
+        quiet
+    }
+
+    /// Counts what other hosts should hear of at once: new values, and hosts
+    /// that come or go. It only ever grows.
+    pub fn news(&self) -> u64 {
+        self.news
+    }
+
+    /// The sequence number for the next value that `id` publishes.
     pub fn next_seq(&self, id: &HostId) -> u64 {
         self.get(id).map_or(1, |held| held.version().seq() + 1)
     }
 
-    /// Returns the record held for `id`, or `None` if there is none yet or
-    /// `id` is not a member.
+    /// Returns the value record held for `id`, or `None` if there is none yet
+    /// or `id` is not a member.
     pub fn get(&self, id: &HostId) -> Option<&Record> {
-        self.0.get(id)?.as_ref()
+        self.members.get(id)?.value.as_ref()
     }
 
-    /// Every member in order of ID, with its record if one has arrived.
-    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Option<&Record>)> {
-        self.0.iter().map(|(id, record)| (id, record.as_ref()))
+    /// Returns the version of the session held for `id`, if there is one.
+    pub fn session(&self, id: &HostId) -> Option<Version> {
+        self.members.get(id)?.held().session()
+    }
+
+    /// Every member in order of ID, with its value record if one has arrived.
+    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Liveness, Option<&Record>)> {
+        self.members
+            .iter()
+            .map(|(id, member)| (id, member.liveness(), member.value.as_ref()))
     }
 
     pub fn digest(&self) -> Digest {
         Digest(
-            self.iter()
-                .filter_map(|(id, record)| Some((*id, record?.version())))
+            self.members
+                .iter()
+                .map(|(id, member)| (*id, member.held()))
+                .filter(|(_, held)| *held != Held::NOTHING)
                 .collect(),
         )
     }
 
     /// Returns the records that are news to the host that sent `digest`.
     pub fn missing_from(&self, digest: &Digest) -> Vec<Record> {
-        self.0
-            .values()
-            .flatten()
-            .filter(|record| is_news(record, digest.0.get(&record.author()).copied()))
-            .cloned()
-            .collect()
+        let mut missing = vec![];
+
+        for (id, member) in &self.members {
+            let held = digest.0.get(id).copied().unwrap_or(Held::NOTHING);
+            let session = member.session.as_ref().map(|session| &session.record);
+            missing.extend(member.value.iter().filter(|r| is_news(r, held.value)));
+            missing.extend(session.filter(|r| is_news(r, held.session())));
+        }
+
+        missing.into_iter().cloned().collect()
     }
 }
 
-/// Whether a host that holds `held` for the author of `record` would replace
-/// it. Both the sender and the receiver of a sync decide by this.
+/// Whether a host that holds `held` for the author and kind of `record` would
+/// replace it. Both the sender and the receiver of a sync decide by this.
 fn is_news(record: &Record, held: Option<Version>) -> bool {
     Some(record.version()) > held
 }
@@ -100,16 +265,39 @@ fn keep_greater(held: &mut Option<Record>, record: Record) -> bool {
 }
 
 /// The versions one host holds, by author: enough for another host to work
-/// out what it lacks.
+/// out what it lacks. The heartbeats are here in full, so they need no message
+/// of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Digest(BTreeMap<HostId, Version>);
+pub struct Digest(BTreeMap<HostId, Held>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    value: Option<Version>,
+    heartbeat: Option<Heartbeat>,
+}
+
+impl Held {
+    const NOTHING: Self = Self {
+        value: None,
+        heartbeat: None,
+    };
+
+    fn session(&self) -> Option<Version> {
+        self.heartbeat.map(|heartbeat| heartbeat.session)
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("a digest of the wrong length")]
 pub struct DigestError;
 
-/// An author, a sequence number and a value hash.
-const ENTRY_LEN: usize = HostId::LEN + 8 + 32;
+/// A sequence number and a value hash.
+const VERSION_LEN: usize = 8 + 32;
+
+/// An author, the version of its value, that of its session, and the count and
+/// token of its latest heartbeat. Zeros stand for what is not held: no value
+/// is known whose hash is zero.
+const ENTRY_LEN: usize = HostId::LEN + 2 * VERSION_LEN + 2 + Token::LEN;
 
 impl Digest {
     /// The length of the digest of a band of `members` hosts, at most.
@@ -122,7 +310,8 @@ impl Digest {
     }
 
     /// Trusts nothing but the length. A digest that misstates what its sender
-    /// holds only changes what that sender gets back.
+    /// holds only changes what that sender gets back, and every heartbeat is
+    /// checked against its session.
     pub fn decode(bytes: &[u8]) -> Result<Self, DigestError> {
         let (entries, []) = bytes.as_chunks::<ENTRY_LEN>() else {
             return Err(DigestError);
@@ -132,40 +321,88 @@ impl Digest {
     }
 }
 
-fn encode_entry((author, version): (&HostId, &Version)) -> [u8; ENTRY_LEN] {
+fn encode_entry((author, held): (&HostId, &Held)) -> [u8; ENTRY_LEN] {
+    let value = encode_version(held.value);
+    let session = encode_version(held.session());
+    let (count, token) = held
+        .heartbeat
+        .map_or(([0; 2], [0; Token::LEN]), |heartbeat| {
+            (heartbeat.count.to_be_bytes(), *heartbeat.token.as_bytes())
+        });
+    let fields: [&[u8]; 5] = [author.as_bytes(), &value, &session, &count, &token];
+
     let mut entry = [0; ENTRY_LEN];
-    let (id, rest) = entry.split_at_mut(HostId::LEN);
-    let (seq, value_hash) = rest.split_at_mut(size_of::<u64>());
-    id.copy_from_slice(author.as_bytes());
-    seq.copy_from_slice(&version.seq.to_be_bytes());
-    value_hash.copy_from_slice(&version.value_hash);
+    let mut rest = &mut entry[..];
+
+    for field in fields {
+        let (start, end) = rest.split_at_mut(field.len());
+        start.copy_from_slice(field);
+        rest = end;
+    }
+
     entry
 }
 
-fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Version) {
-    let (author, rest) = entry.split_first_chunk().expect("an entry holds an ID");
-    let (seq, value_hash) = rest.split_first_chunk().expect("an entry holds a number");
-    let version = Version {
-        seq: u64::from_be_bytes(*seq),
-        value_hash: value_hash.try_into().expect("the rest is a hash"),
+fn decode_entry(entry: &[u8; ENTRY_LEN]) -> (HostId, Held) {
+    const FITS: &str = "an entry holds every field";
+    let (author, rest) = entry.split_first_chunk().expect(FITS);
+    let (value, rest) = rest.split_first_chunk().expect(FITS);
+    let (session, rest) = rest.split_first_chunk().expect(FITS);
+    let (count, token) = rest.split_first_chunk().expect(FITS);
+    let heartbeat = decode_version(session).map(|session| Heartbeat {
+        session,
+        count: u16::from_be_bytes(*count),
+        token: Token::from_bytes(token.try_into().expect(FITS)),
+    });
+
+    let held = Held {
+        value: decode_version(value),
+        heartbeat,
     };
 
-    (HostId::from_bytes(*author), version)
+    (HostId::from_bytes(*author), held)
 }
 
-/// Kani checks these for every version. Records here are empty, because the
-/// registry never looks inside one.
+fn encode_version(version: Option<Version>) -> [u8; VERSION_LEN] {
+    let mut bytes = [0; VERSION_LEN];
+
+    if let Some(version) = version {
+        let (seq, value_hash) = bytes.split_at_mut(size_of::<u64>());
+        seq.copy_from_slice(&version.seq.to_be_bytes());
+        value_hash.copy_from_slice(&version.value_hash);
+    }
+
+    bytes
+}
+
+fn decode_version(bytes: &[u8; VERSION_LEN]) -> Option<Version> {
+    if *bytes == [0; VERSION_LEN] {
+        return None;
+    }
+
+    let (seq, value_hash) = bytes.split_first_chunk().expect("a version has a number");
+
+    Some(Version {
+        seq: u64::from_be_bytes(*seq),
+        value_hash: value_hash.try_into().expect("the rest is a hash"),
+    })
+}
+
+/// Kani checks these for every version. Records here are empty, because these
+/// functions never look inside one.
 #[cfg(kani)]
 mod proofs {
     use super::*;
 
-    fn record() -> Record {
-        let version = Version {
+    fn version() -> Version {
+        Version {
             seq: kani::any(),
             value_hash: kani::any(),
-        };
+        }
+    }
 
-        Record::unsigned(HostId::from_bytes([0; HostId::LEN]), version)
+    fn record() -> Record {
+        Record::unsigned(HostId::from_bytes([0; HostId::LEN]), version())
     }
 
     /// The order of arrival is arbitrary here, so this also says that merging
@@ -197,10 +434,26 @@ mod proofs {
 
     /// A digest is only entries, so one of any length survives too.
     #[kani::proof]
-    #[kani::unwind(73)]
+    #[kani::unwind(42)]
     fn a_digest_entry_survives_the_wire() {
-        let entry: [u8; ENTRY_LEN] = kani::any();
-        let (author, version) = decode_entry(&entry);
-        assert_eq!(encode_entry((&author, &version)), entry);
+        // A hash of zero is one that nobody can produce.
+        let held_version = || {
+            let version = version();
+            kani::assume(version.value_hash != [0; 32]);
+            version
+        };
+        let held = Held {
+            value: kani::any::<bool>().then(held_version),
+            heartbeat: kani::any::<bool>().then(|| Heartbeat {
+                session: held_version(),
+                count: kani::any(),
+                token: Token::from_bytes(kani::any()),
+            }),
+        };
+        let author = HostId::from_bytes(kani::any());
+        assert_eq!(
+            decode_entry(&encode_entry((&author, &held))),
+            (author, held)
+        );
     }
 }

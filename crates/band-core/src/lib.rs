@@ -4,11 +4,13 @@
 //! daemon calls it and carries out what it returns, so tests can run a whole
 //! band in one thread and choose every order of events.
 
+mod liveness;
 mod record;
 mod registry;
 
+pub use liveness::{BEATS, Heart, Heartbeat, Liveness, QUIET_LIMIT};
 pub use record::{
-    HostId, ParseHostIdError, Record, RecordError, ValueTooLong, Version, WorkingKey,
+    HostId, Kind, ParseHostIdError, Record, RecordError, ValueTooLong, Version, WorkingKey,
 };
 pub use registry::{Digest, DigestError, Registry};
 

@@ -2,9 +2,9 @@ mod daemon;
 mod home;
 mod members;
 
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -39,6 +39,12 @@ enum Command {
         /// this host included. The daemon listens on its own line's address.
         #[arg(long)]
         members: PathBuf,
+        /// How often to sync with another member and show that this host is
+        /// up, from 0.1 to 3600. News does not wait for this. A host that is
+        /// quiet for six times as long is dialed, and is silent if it does not
+        /// answer. Hosts may differ.
+        #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = parse_interval)]
+        sync_every: Duration,
     },
     /// Ask the local daemon to ping every member. Fails unless all answer.
     Ping(HomeArg),
@@ -52,9 +58,21 @@ enum Command {
         home: HomeArg,
         value: String,
     },
-    /// Print what the local daemon knows of every member: its ID, then its
-    /// record's sequence number and value, or `-` if none has arrived.
+    /// Print what the local daemon knows of every member: its ID, then
+    /// `alive`, `silent`, `left` or `unknown`, then its record's sequence
+    /// number and value, or `-` if none has arrived. Hosts judge for
+    /// themselves who is alive, and can be wrong.
     Records(HomeArg),
+}
+
+fn parse_interval(text: &str) -> Result<Duration> {
+    let seconds: f64 = text.parse().context("not a number of seconds")?;
+    ensure!(
+        (0.1..=3600.0).contains(&seconds),
+        "not between 0.1 and 3600 seconds"
+    );
+
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 fn main() -> Result<()> {
@@ -79,8 +97,13 @@ async fn run(command: Command) -> Result<()> {
                 keys.endpoint_key.public()
             )?;
         }
-        Command::Run { home, members } => {
-            daemon::run(Home::new(home.home), Members::load(&members)?).await?;
+        Command::Run {
+            home,
+            members,
+            sync_every,
+        } => {
+            let members = Members::load(&members)?;
+            daemon::run(Home::new(home.home), members, sync_every).await?;
         }
         Command::Ping(home) => writeln!(out, "{}", ask(home, "ping", b"").await?)?,
         Command::Publish { home, value } => {

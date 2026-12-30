@@ -1,26 +1,57 @@
 //! Lets the fuzzer play the other end of an exchange. It can send any mix of
-//! raw bytes and well-formed frames, and holds some genuine records to send or
-//! damage. Whatever it does, the host must finish, hold only genuine records,
-//! and never go back.
+//! raw bytes and well-formed frames, and holds some genuine records and
+//! digests to send or damage. Whatever it does, the host must finish, hold only
+//! genuine records and heartbeats, and never go back.
 #![no_main]
 
 use std::sync::{LazyLock, Mutex};
 
 use arbitrary::Arbitrary;
 use band::sync::{exchange, lock};
-use band_core::{Record, Registry, WorkingKey};
+use band_core::{Digest, Heart, Record, Registry, WorkingKey};
 use libfuzzer_sys::fuzz_target;
 
 static KEYS: LazyLock<[WorkingKey; 3]> =
     LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
-/// Two records of each of the first two hosts, which are members, and of the
-/// third, which is not.
-static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| {
-    KEYS.iter()
-        .flat_map(|key| [1, 2].map(|seq| key.sign(seq, b"value").expect("a short value")))
-        .collect()
+/// What the peer has to work with.
+struct Genuine {
+    /// Two values and two sessions of each of the first two hosts, which are
+    /// members, and of the third, which is not.
+    records: Vec<Record>,
+    /// Encoded digests of a host that has heard one host's heartbeats, taken
+    /// after each. Every heartbeat ever sent is in one of them.
+    digests: Vec<Vec<u8>>,
+}
+
+static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
+    let (mut records, mut digests) = (vec![], vec![]);
+
+    for key in &*KEYS {
+        for seq in [1, 2] {
+            records.push(key.sign(seq, b"value").expect("a short value"));
+            let (mut heart, session) = Heart::start(key, seq, [seq as u8; 32]);
+            let mut listener = Registry::new([key.id()]);
+            listener.merge(session.clone());
+            records.push(session);
+            digests.push(listener.digest().encode());
+
+            for _ in 0..5 {
+                listener.hear(&key.id(), &heart.beat().expect("a long session"));
+                digests.push(listener.digest().encode());
+            }
+
+            listener.hear(&key.id(), &heart.stop());
+            digests.push(listener.digest().encode());
+        }
+    }
+
+    Genuine { records, digests }
 });
+
+/// The last part of a digest's entry: a session's version, and the count and
+/// token of a heartbeat.
+const HEARTBEAT_LEN: usize = 40 + 2 + 32;
 
 #[derive(Arbitrary, Debug)]
 enum Piece<'a> {
@@ -28,6 +59,7 @@ enum Piece<'a> {
     Frame(&'a [u8]),
     Record(u8),
     Damaged { record: u8, at: u16, xor: u8 },
+    Digest { which: u8, at: u16, xor: u8 },
 }
 
 #[derive(Arbitrary, Debug)]
@@ -36,8 +68,15 @@ struct Input<'a> {
     pieces: Vec<Piece<'a>>,
 }
 
-fn pick(which: u8) -> &'static Record {
-    &RECORDS[usize::from(which) % RECORDS.len()]
+fn pick<T>(from: &[T], which: u8) -> &T {
+    &from[usize::from(which) % from.len()]
+}
+
+fn damage(bytes: &[u8], at: u16, xor: u8) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    let at = usize::from(at) % bytes.len();
+    bytes[at] ^= xor;
+    bytes
 }
 
 fn frame(sent: &mut Vec<u8>, bytes: &[u8]) {
@@ -46,9 +85,12 @@ fn frame(sent: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fuzz_target!(|input: Input| {
+    let Genuine { records, digests } = &*GENUINE;
     let mut registry = Registry::new(KEYS[..2].iter().map(WorkingKey::id));
     for which in input.held.into_iter().flatten() {
-        registry.merge(pick(which).clone());
+        registry.merge(pick(records, which).clone());
+        let digest = Digest::decode(pick(digests, which)).expect("a genuine digest");
+        registry.hear_all(&digest);
     }
     let before = registry.clone();
 
@@ -57,12 +99,12 @@ fuzz_target!(|input: Input| {
         match piece {
             Piece::Raw(bytes) => sent.extend(bytes),
             Piece::Frame(bytes) => frame(&mut sent, bytes),
-            Piece::Record(which) => frame(&mut sent, pick(which).as_bytes()),
+            Piece::Record(which) => frame(&mut sent, pick(records, which).as_bytes()),
             Piece::Damaged { record, at, xor } => {
-                let mut bytes = pick(record).as_bytes().to_vec();
-                let at = usize::from(at) % bytes.len();
-                bytes[at] ^= xor;
-                frame(&mut sent, &bytes);
+                frame(&mut sent, &damage(pick(records, record).as_bytes(), at, xor));
+            }
+            Piece::Digest { which, at, xor } => {
+                frame(&mut sent, &damage(pick(digests, which), at, xor));
             }
         }
     }
@@ -80,12 +122,21 @@ fuzz_target!(|input: Input| {
         after.get(&KEYS[2].id()).is_none(),
         "took a stranger's record"
     );
-    for record in after.iter().filter_map(|(_, record)| record) {
+    for record in after.iter().filter_map(|(.., record)| record) {
         assert!(
-            RECORDS
+            records
                 .iter()
                 .any(|genuine| genuine.as_bytes() == record.as_bytes()),
             "took a forged record"
+        );
+    }
+    let digest = after.digest().encode();
+    for entry in digest.chunks(Digest::max_len(1)) {
+        let heartbeat = &entry[entry.len() - HEARTBEAT_LEN..];
+        assert!(
+            heartbeat == [0; HEARTBEAT_LEN]
+                || digests.iter().any(|genuine| genuine.ends_with(heartbeat)),
+            "took a forged heartbeat"
         );
     }
 });

@@ -7,25 +7,26 @@ use std::{
         mpsc::{SyncSender, sync_channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use band::sync::{self, exchange, lock};
 use band_core::{
-    HostId, Registry, WorkingKey,
+    Heart, HostId, Liveness, Registry, WorkingKey,
     ping::{self, PING, PONG},
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, presets},
 };
+use rand::seq::IteratorRandom;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
@@ -42,8 +43,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 /// band's digests alone need several seconds.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often this host starts a sync, with one peer or another.
-const GOSSIP_INTERVAL: Duration = Duration::from_secs(1);
+/// How many peers a host tells at once when it has news. Each of them does the
+/// same, so news reaches nearly every host within seconds, and the regular
+/// syncs reach the rest.
+const FANOUT: usize = 4;
+
+/// The least time between two rounds of passing on news. News that comes in
+/// meanwhile goes out together in the next one.
+const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many hosts may be connecting to this one at the same moment. Members
 /// need only a few.
@@ -60,10 +67,15 @@ struct Daemon {
     endpoint: Endpoint,
     members: Members,
     registry: Mutex<Registry>,
+    /// This host's session, from its first beat until it leaves.
+    heart: Mutex<Option<Heart>>,
+    /// How much news this host has had, as last counted by the registry.
+    news: watch::Sender<u64>,
+    sync_every: Duration,
 }
 
 /// Runs until the process is told to stop.
-pub async fn run(home: Home, members: Members) -> Result<()> {
+pub async fn run(home: Home, members: Members, sync_every: Duration) -> Result<()> {
     let Keys {
         working_key,
         endpoint_key,
@@ -100,22 +112,30 @@ pub async fn run(home: Home, members: Members) -> Result<()> {
         endpoint,
         members,
         registry: Mutex::new(registry),
+        heart: Mutex::new(None),
+        news: watch::Sender::new(0),
+        sync_every,
     });
-    let peers = daemon.members.iter().filter(|member| member.id != id);
-    let peers: Vec<Member> = peers.copied().collect();
-    let cycle = GOSSIP_INTERVAL * peers.len() as u32;
-    let mut gossip: JoinSet<()> = peers
-        .into_iter()
-        .map(|peer| daemon.clone().gossip(peer, cycle))
+    let mut tasks: JoinSet<()> = daemon
+        .peers()
+        .map(|&peer| daemon.clone().gossip(peer))
         .collect();
+    tasks.spawn(daemon.clone().pass_on_news());
+    tasks.spawn(daemon.clone().keep_time());
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
         never = daemon.serve_local(socket) => never,
-        Some(_) = gossip.join_next() => Err(anyhow!("gossip with a peer stopped")),
+        Some(_) = tasks.join_next() => Err(anyhow!("a background task stopped")),
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
         _ = terminate.recv() => Ok(()),
     };
-    drop(gossip);
+    // Once these have ended, nothing can open another session.
+    tasks.shutdown().await;
+
+    if result.is_ok() {
+        daemon.leave().await;
+    }
+
     daemon.endpoint.close().await;
     result
 }
@@ -178,6 +198,7 @@ impl Daemon {
             lock(&self.registry).merge(record),
             "the band had a later record of this host than its own disk; publish again"
         );
+        self.note_news();
 
         Ok(seq)
     }
@@ -208,14 +229,17 @@ impl Daemon {
 
     async fn sync(&self, member: &Member) -> Result<()> {
         let (connection, mut send, mut receive) = self.dial(member, sync::ALPN).await?;
-        in_time("syncing", EXCHANGE_TIMEOUT, async {
+        let result = in_time("syncing", EXCHANGE_TIMEOUT, async {
             exchange(&self.registry, &mut send, &mut receive).await?;
             // The other end finishes its stream only after it has everything,
             // so hanging up before then could discard records still in flight.
             receive.read_to_end(0).await?;
             Ok(())
         })
-        .await?;
+        .await;
+        // Even a sync that broke off may have brought some.
+        self.note_news();
+        result?;
         connection.close(0u32.into(), b"done");
         Ok(())
     }
@@ -248,12 +272,14 @@ impl Daemon {
         let address = EndpointAddr::new(member.endpoint_id).with_ip_addr(member.address);
         let what = format!("connecting to {}", member.address);
 
-        in_time(&what, REPLY_TIMEOUT, async {
+        let opened = in_time(&what, REPLY_TIMEOUT, async {
             let connection = self.endpoint.connect(address, alpn).await?;
             let (send, receive) = connection.open_bi().await?;
             Ok((connection, send, receive))
         })
-        .await
+        .await?;
+        lock(&self.registry).met(&member.id);
+        Ok(opened)
     }
 
     async fn serve_members(self: &Arc<Self>) {
@@ -314,7 +340,8 @@ impl Daemon {
             bail!("refused endpoint {endpoint_id}: not a member");
         };
 
-        in_time("serving it", EXCHANGE_TIMEOUT, async {
+        lock(&self.registry).met(&member.id);
+        let result = in_time("serving it", EXCHANGE_TIMEOUT, async {
             let (mut send, mut receive) = connection.accept_bi().await?;
 
             if connection.alpn() == sync::ALPN {
@@ -325,8 +352,9 @@ impl Daemon {
 
             Ok(send.finish()?)
         })
-        .await
-        .with_context(|| format!("member {}", member.id))?;
+        .await;
+        self.note_news();
+        result.with_context(|| format!("member {}", member.id))?;
         // Dropping the connection discards whatever is still in flight, so
         // wait for the caller to hang up. It gives up within this time itself.
         drop(timeout(EXCHANGE_TIMEOUT, connection.closed()).await);
@@ -392,13 +420,13 @@ impl Daemon {
     fn records(&self) -> String {
         lock(&self.registry)
             .iter()
-            .map(|(id, record)| match record {
+            .map(|(id, liveness, record)| match record {
                 Some(record) => format!(
-                    "{id} {} {}\n",
+                    "{id} {liveness} {} {}\n",
                     record.version().seq(),
                     record.value().escape_ascii()
                 ),
-                None => format!("{id} -\n"),
+                None => format!("{id} {liveness} -\n"),
             })
             .collect()
     }

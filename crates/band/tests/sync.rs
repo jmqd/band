@@ -204,7 +204,7 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
     let ten = 10
         * full
             .iter()
-            .map(|(_, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
+            .map(|(_, _, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
             .max()
             .unwrap() as u64;
     let got = [(); 2].map(|()| {
@@ -229,5 +229,5 @@ fn a_frame_that_claims_to_be_huge_is_refused_unread() {
 /// A daemon built today must still answer one built from the first version.
 #[test]
 fn syncs_keep_their_name() {
-    assert_eq!(ALPN, b"band/sync/0");
+    assert_eq!(ALPN, b"band/sync/1");
 }

@@ -3,13 +3,17 @@
 
 A model of `crates/band-core/src/registry.rs` and of a band of hosts that
 gossip. `Registry.merge`, `digest` and `missingFrom` follow the Rust, except
-that every host here is a member.
+that every host here is a member. The first part holds for values and sessions
+alike: read `Host` as a host together with a kind of record. The band of hosts
+after it publishes values, and the last part is about signs of life.
 
 The model assumes what the code gets from elsewhere:
 
 * Nobody can forge a signature. A host can therefore receive only records that
   some host published, though it may receive them late, twice, out of order, or
   not at all.
+* Nobody can invert a hash. A host can therefore receive only heartbeats that
+  the host they speak of has sent.
 * Admitted hosts follow the protocol, and their disks survive a crash.
 
 The hash of a value may collide. The theorems speak of versions, and the last
@@ -25,6 +29,7 @@ namespace Band
 structure Version where
   seq : Nat
   valueHash : Nat
+deriving DecidableEq
 
 /-- Compares by sequence number, then by hash. `none` stands for a member that
 has not been heard from, and is less than every version, as in Rust. -/
@@ -136,6 +141,11 @@ theorem Registry.merge_only {a : Host} {q : Record Host Value}
   split at h
   · cases h; rename_i c; exact .inr ⟨rfl, c.1⟩
   · exact .inl h
+
+/-- A merge touches nothing but what it is about. A host that opens a session
+therefore replaces no value, whatever its disk went back to. -/
+theorem Registry.merge_elsewhere {a : Host} (h : a ≠ r.author) : g.merge hash r a = g a := by
+  simp [Registry.merge, h]
 
 theorem Registry.mergeAll_grows (a : Host) :
     AtMost (g.digest hash a) ((g.mergeAll hash rs).digest hash a) := by
@@ -582,5 +592,124 @@ theorem Registry.same_record {f g : Registry Host Value} (ff : f.Filed) (fg : g.
       cases r; cases q
       simp_all
       exact injective _ _ same.2
+
+/-! ## Signs of life
+
+What one host holds of another's session. `none` means no session yet. -/
+
+/-- A session, and how many of its tokens have been revealed. The count stands
+for the token, because nobody else can make one that was not revealed. The last
+count is the farewell. -/
+structure Pulse where
+  session : Version
+  count : Nat
+deriving DecidableEq
+
+/-- `q` is later than what is held: from a greater session, or further on in the
+same one. -/
+def Later (held : Option Pulse) (q : Pulse) : Prop :=
+  match held with
+  | none => True
+  | some p => Less (some p.session) (some q.session) ∨ (p.session = q.session ∧ p.count < q.count)
+
+/-- Takes in a session record, as `Registry::merge` does. -/
+def takeSession (held : Option Pulse) (v : Version) : Option Pulse :=
+  if Less (held.map Pulse.session) (some v) then some ⟨v, 0⟩ else held
+
+/-- Takes in a heartbeat, as `Registry::hear` does. -/
+def hear (held : Option Pulse) (q : Pulse) : Option Pulse :=
+  match held with
+  | none => none
+  | some p => if p.session = q.session ∧ p.count < q.count then some q else some p
+
+theorem Later.trans {held : Option Pulse} {q r : Pulse} (hq : Later held q)
+    (qr : Later (some q) r) : Later held r := by
+  cases held with
+  | none => trivial
+  | some p =>
+    rcases p with ⟨⟨_, _⟩, _⟩; rcases q with ⟨⟨_, _⟩, _⟩; rcases r with ⟨⟨_, _⟩, _⟩
+    simp [Later, Less] at *
+    omega
+
+theorem Later.irrefl (q : Pulse) : ¬ Later (some q) q := by simp [Later, Less]
+
+/-- What is held changes only to something later, so it never goes back. -/
+theorem takeSession_later {held : Option Pulse} {v : Version}
+    (changed : takeSession held v ≠ held) :
+    takeSession held v = some ⟨v, 0⟩ ∧ Later held ⟨v, 0⟩ := by
+  unfold takeSession at *
+  split at changed
+  · rename_i less
+    refine ⟨by simp [less], ?_⟩
+    cases held with
+    | none => trivial
+    | some p => exact .inl less
+  · exact absurd rfl changed
+
+theorem hear_later {held : Option Pulse} {q : Pulse} (changed : hear held q ≠ held) :
+    hear held q = some q ∧ Later held q := by
+  cases held with
+  | none => exact absurd rfl changed
+  | some p =>
+    by_cases c : p.session = q.session ∧ p.count < q.count
+    · exact ⟨by simp only [hear, ite_eq_left c], .inr c⟩
+    · exact absurd (by simp only [hear, ite_eq_right c]) changed
+
+/-- **A complete sync loses no heartbeat.** By `sync_complete`, a host ends up
+with at least the other's session. Once it has then heard the other's
+heartbeat, that is not later than what it holds. -/
+theorem hear_takes {held : Option Pulse} {q : Pulse}
+    (session : AtMost (some q.session) (held.map Pulse.session)) :
+    ∃ p, hear held q = some p ∧ ¬ Later (some p) q := by
+  cases held with
+  | none => simp [AtMost, Less] at session
+  | some p =>
+    by_cases c : p.session = q.session ∧ p.count < q.count
+    · exact ⟨q, by simp only [hear, ite_eq_left c], Later.irrefl q⟩
+    · refine ⟨p, by simp only [hear, ite_eq_right c], ?_⟩
+      rintro (less | same)
+      · exact session less
+      · exact c same
+
+/-- A host that held `before` has since taken in `n` signs of life, each later
+than the one before it, out of all those `sent`. -/
+inductive Took (sent : List Pulse) (before : Option Pulse) : Nat → Option Pulse → Prop
+  | none : Took sent before 0 before
+  | one {n held q} : Took sent before n held → q ∈ sent → Later held q →
+      Took sent before (n + 1) (some q)
+
+theorem length_le_of_distinct {xs ys : List Pulse} (distinct : xs.Nodup)
+    (sub : ∀ x, x ∈ xs → x ∈ ys) : xs.length ≤ ys.length := by
+  induction xs generalizing ys with
+  | nil => simp
+  | cons x xs ih =>
+    have ⟨fresh, distinct⟩ := List.nodup_cons.1 distinct
+    have mem := sub x (.head _)
+    have := ih (ys := ys.erase x) distinct fun y hy =>
+      (List.mem_erase_of_ne fun e : y = x => fresh (e ▸ hy)).2 (sub y (.tail _ hy))
+    have := List.length_erase_of_mem mem
+    have := List.length_pos_of_mem mem
+    simp only [List.length_cons]
+    omega
+
+/-- **A dead host falls quiet.** It has sent only so many signs of life, and
+however they are delayed, repeated or reordered, no host takes in more than
+that many. After the last one, only an answer to a dial can make it look
+alive. -/
+theorem Took.bounded {sent : List Pulse} {before held : Option Pulse} {n : Nat}
+    (took : Took sent before n held) : n ≤ sent.length := by
+  suffices h : ∃ xs : List Pulse, xs.length = n ∧ xs.Nodup ∧
+      ∀ x, x ∈ xs → x ∈ sent ∧ ¬ Later held x by
+    obtain ⟨xs, rfl, distinct, all⟩ := h
+    exact length_le_of_distinct distinct fun x hx => (all x hx).1
+  induction took with
+  | none => exact ⟨[], rfl, .nil, by simp⟩
+  | @one n held q _ known later ih =>
+    obtain ⟨xs, rfl, distinct, all⟩ := ih
+    refine ⟨q :: xs, rfl, List.nodup_cons.2 ⟨fun h => (all q h).2 later, distinct⟩, ?_⟩
+    intro x hx
+    cases hx with
+    | head => exact ⟨known, Later.irrefl q⟩
+    | tail _ hx => exact ⟨(all x hx).1, fun l => (all x hx).2 (later.trans l)⟩
 
 end Band

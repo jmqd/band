@@ -71,7 +71,7 @@ fn greatest<'a>(records: impl IntoIterator<Item = &'a Record>) -> BTreeMap<HostI
 fn versions(registry: &Registry) -> BTreeMap<HostId, Version> {
     registry
         .iter()
-        .filter_map(|(id, record)| Some((*id, record?.version())))
+        .filter_map(|(id, _, record)| Some((*id, record?.version())))
         .collect()
 }
 
@@ -122,7 +122,7 @@ proptest! {
             band.check()?;
         }
         let held = band.hosts.each_ref().map(|host| host.registry.clone());
-        let newest = greatest(held.iter().flat_map(Registry::iter).filter_map(|(_, record)| record));
+        let newest = greatest(held.iter().flat_map(Registry::iter).filter_map(|(.., record)| record));
         band.settle();
         for host in &band.hosts {
             prop_assert_eq!(versions(&host.registry), newest.clone());
@@ -250,7 +250,7 @@ impl Band {
     /// No host holds anything that its author did not publish.
     fn check(&self) -> Result<(), TestCaseError> {
         for host in &self.hosts {
-            for (id, record) in host.registry.iter() {
+            for (id, _, record) in host.registry.iter() {
                 let Some(record) = record else { continue };
                 prop_assert_eq!(record.author(), *id);
                 prop_assert!(

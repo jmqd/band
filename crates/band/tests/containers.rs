@@ -24,7 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// Waits for the members file, so that a container can start before the IDs of
 /// the others are known. After a restart the file is already there.
 const BOOT: &str = "until [ -f /members ]; do sleep 0.05; done
-exec band run --home /home/band --members /members";
+exec band run --home /home/band --members /members --sync-every 1";
 
 fn docker(args: &[&str]) -> Output {
     Command::new("docker")
@@ -128,13 +128,26 @@ impl Host {
         eventually("a publish succeeds", || self.try_publish(value))
     }
 
-    /// `<sequence> <value>`, or `-` if this host has no record of `about`.
-    fn record_of(&self, about: &Host) -> Option<String> {
+    /// What this host makes of `about`: whether it is up, and then
+    /// `<sequence> <value>`, or `-` if it has no record. `None` if the daemon
+    /// does not answer or `about` is not in its band.
+    fn view_of(&self, about: &Host) -> Option<(String, String)> {
         let output = self.band(&["records"]);
         let text = String::from_utf8(output.stdout).expect("output is text");
         let mut lines = text.lines().filter_map(|line| line.split_once(' '));
-        let (_, record) = lines.find(|(id, _)| *id == about.id)?;
-        Some(record.to_owned())
+        let (_, view) = lines.find(|(id, _)| *id == about.id)?;
+        let (liveness, record) = view.split_once(' ').expect("two fields follow the ID");
+        Some((liveness.to_owned(), record.to_owned()))
+    }
+
+    fn record_of(&self, about: &Host) -> Option<String> {
+        Some(self.view_of(about)?.1)
+    }
+
+    fn eventually_sees(&self, about: &Host, expected: &str) {
+        eventually(&format!("{} sees {expected}", self.address), || {
+            (self.view_of(about)?.0 == expected).then_some(())
+        });
     }
 
     fn eventually_knows(&self, about: &Host, expected: &str) {
@@ -295,6 +308,102 @@ fn a_split_band_works_on_each_side_and_agrees_once_it_heals() {
 
 #[test]
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn each_side_of_a_split_sees_the_other_go_silent_and_return() {
+    let band = Band::start(5);
+    let up = |hosts: &[Host]| {
+        for (a, b) in hosts.iter().flat_map(|a| hosts.iter().map(move |b| (a, b))) {
+            a.eventually_sees(b, "alive");
+        }
+    };
+    up(&band.hosts);
+    band.split(&[0, 1]);
+    let (few, most) = band.hosts.split_at(2);
+
+    for (a, b) in few.iter().flat_map(|a| most.iter().map(move |b| (a, b))) {
+        a.eventually_sees(b, "silent");
+        b.eventually_sees(a, "silent");
+    }
+
+    up(few);
+    up(most);
+    band.hosts.iter().for_each(Host::mend);
+    up(&band.hosts);
+}
+
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_has_left() {
+    let band = Band::start(4);
+
+    let [first, second, killed, stopped] = band.hosts.as_slice() else {
+        unreachable!("four hosts were started")
+    };
+
+    for host in [killed, stopped] {
+        first.eventually_sees(host, "alive");
+        second.eventually_sees(host, "alive");
+    }
+
+    killed.kill();
+    must(&["stop", &stopped.container]);
+
+    for host in [first, second] {
+        host.eventually_sees(stopped, "left");
+        host.eventually_sees(killed, "silent");
+        assert_eq!(host.view_of(stopped).expect("it is up").0, "left");
+    }
+
+    killed.boot();
+    stopped.boot();
+
+    for host in &band.hosts {
+        host.eventually_sees(killed, "alive");
+        host.eventually_sees(stopped, "alive");
+    }
+}
+
+/// Each start opens a new session. That must not make a value from an old
+/// backup look newer than what the host published since.
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
+fn a_host_restored_from_a_backup_returns_without_undoing_what_it_published() {
+    let band = Band::start(3);
+
+    let [restored, first, second] = band.hosts.as_slice() else {
+        unreachable!("three hosts were started")
+    };
+
+    restored.publish("old");
+    restored.sh("cp /home/band/record /backup");
+    restored.publish("new");
+    first.eventually_knows(restored, "2 new");
+    second.eventually_knows(restored, "2 new");
+
+    for host in [first, second] {
+        host.cut(restored);
+    }
+
+    restored.sh("cp /backup /home/band/record");
+
+    for _ in 0..4 {
+        restored.kill();
+        restored.boot();
+        restored.eventually_sees(restored, "alive");
+        assert_eq!(restored.record_of(restored).as_deref(), Some("1 old"));
+    }
+
+    first.eventually_sees(restored, "silent");
+    first.mend();
+    second.mend();
+
+    for host in &band.hosts {
+        host.eventually_sees(restored, "alive");
+        host.eventually_knows(restored, "2 new");
+    }
+}
+
+#[test]
+#[ignore = "needs Docker: run scripts/check.sh e2e"]
 fn news_passes_through_a_host_that_can_reach_both_sides() {
     let band = Band::start(3);
 
@@ -367,7 +476,13 @@ impl Machine {
             "sleep",
             "infinity",
         ]));
-        machine.sh("truncate --size 64M /image; mkfs.ext4 -q /image; mkdir /disk; mount -o loop /image /disk");
+        // A container sees only the loop devices that existed when it started,
+        // and other tests add and take them all the time.
+        machine.sh(
+            "for n in $(seq 0 63); do [ -e /dev/loop$n ] || mknod /dev/loop$n b 7 $n; done
+            truncate --size 64M /image; mkfs.ext4 -q /image
+            mkdir /disk; mount -o loop /image /disk",
+        );
         machine
     }
 
@@ -390,7 +505,7 @@ impl Machine {
     }
 
     fn boot(&self) {
-        let run = "exec band run --home /disk/band --members /members";
+        let run = "exec band run --home /disk/band --members /members --sync-every 1";
         must(&["exec", "--detach", &self.0, "sh", "-c", run]);
         self.eventually("band records --home /disk/band");
     }
@@ -479,10 +594,23 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
     must(&["pause", &frozen.container]);
     author.publish("while you slept");
     witness.eventually_knows(author, "1 while you slept");
+    witness.eventually_sees(frozen, "silent");
     // Outlast every timeout, so that open connections are gone too.
     thread::sleep(Duration::from_secs(8));
     must(&["unpause", &frozen.container]);
+
+    // It slept for longer than it takes to call a host silent, but it was the
+    // one that was silent.
+    for _ in 0..20 {
+        for host in [author, witness] {
+            assert_ne!(frozen.view_of(host).expect("it is up").0, "silent");
+        }
+
+        thread::sleep(Duration::from_millis(100));
+    }
+
     frozen.eventually_knows(author, "1 while you slept");
+    witness.eventually_sees(frozen, "alive");
 }
 
 #[test]
@@ -597,5 +725,9 @@ fn a_band_survives_random_harm() {
         }
 
         band.eventually_all_know(author, &own);
+
+        for host in &band.hosts {
+            host.eventually_sees(author, "alive");
+        }
     }
 }

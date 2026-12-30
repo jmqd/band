@@ -1,18 +1,19 @@
-//! A statement that a host signs about itself.
+//! A statement that a host signs about itself: either a value it publishes, or
+//! the start of a session.
 //!
 //! An encoded record is its fields end to end, and the signature covers every
 //! byte before it:
 //!
 //! | bytes  | field                                          |
 //! |--------|------------------------------------------------|
-//! | 24     | [`FORMAT`]: the format, its version, algorithm |
+//! | 24, 25 | [`Kind::format`]: kind, version and algorithm  |
 //! | 2592   | the author's public key                        |
 //! | 8      | sequence number, big-endian                    |
-//! | 0–1024 | value                                          |
+//! | 0–1024 | value; in a session, the 32-byte anchor        |
 //! | 4627   | signature                                      |
 //!
-//! Only the value varies in length, so the total length fixes every field and
-//! a record has exactly one encoding.
+//! The format fixes the length of every field but the value, so the total
+//! length fixes that too, and a record has exactly one encoding.
 
 use std::{fmt, str::FromStr, sync::Arc};
 
@@ -23,10 +24,41 @@ use aws_lc_rs::{
 use data_encoding::HEXLOWER;
 use thiserror::Error;
 
-/// Opens every record. It keeps a record's signature from passing as one over
-/// any other kind of message, and it names the algorithm. A second format also
-/// needs a new sync protocol version, because `band/sync/0` promises this one.
-const FORMAT: &[u8; 24] = b"band/record/0 ML-DSA-87\n";
+use crate::liveness::Token;
+
+/// What a record says. Each kind has its own sequence numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A value that the host publishes.
+    Value,
+    /// The anchor of a hash chain, whose tokens show that the host is up.
+    Session,
+}
+
+impl Kind {
+    /// Opens every record of this kind. It keeps a record's signature from
+    /// passing as one over anything else, and it names the algorithm. Another
+    /// format also needs a new sync protocol version, because `band/sync/1`
+    /// promises these.
+    const fn format(self) -> &'static [u8] {
+        match self {
+            Self::Value => b"band/record/0 ML-DSA-87\n",
+            Self::Session => b"band/session/0 ML-DSA-87\n",
+        }
+    }
+
+    fn allows(self, value: &[u8]) -> bool {
+        match self {
+            Self::Value => value.len() <= Record::MAX_VALUE_LEN,
+            Self::Session => value.len() == Token::LEN,
+        }
+    }
+
+    const fn value_start(self) -> usize {
+        self.format().len() + KEY_LEN + size_of::<u64>()
+    }
+}
+
 const KEY_LEN: usize = 2592;
 const SIGNATURE_LEN: usize = 4627;
 
@@ -79,7 +111,8 @@ impl FromStr for HostId {
     }
 }
 
-/// Orders the records of one author: the greater version wins everywhere.
+/// Orders the records of one author and kind: the greater version wins
+/// everywhere.
 ///
 /// The sequence number decides. The hash matters only when an author reuses a
 /// number, as a host restored from an old backup can: it still makes every
@@ -124,12 +157,20 @@ impl WorkingKey {
     }
 
     pub fn sign(&self, seq: u64, value: &[u8]) -> Result<Record, ValueTooLong> {
-        if value.len() > Record::MAX_VALUE_LEN {
+        if !Kind::Value.allows(value) {
             return Err(ValueTooLong(value.len()));
         }
 
+        Ok(self.seal(Kind::Value, seq, value))
+    }
+
+    pub(crate) fn sign_session(&self, number: u64, anchor: &Token) -> Record {
+        self.seal(Kind::Session, number, anchor.as_bytes())
+    }
+
+    fn seal(&self, kind: Kind, seq: u64, value: &[u8]) -> Record {
         let mut bytes = [
-            FORMAT,
+            kind.format(),
             self.pair.public_key().as_ref(),
             &seq.to_be_bytes(),
             value,
@@ -142,11 +183,12 @@ impl WorkingKey {
             .sign(message, signature)
             .expect("the buffer fits the signature");
 
-        Ok(Record {
+        Record {
+            kind,
             author: self.id,
             version: Version::of(seq, value),
             bytes: bytes.into(),
-        })
+        }
     }
 }
 
@@ -159,6 +201,7 @@ pub struct ValueTooLong(usize);
 /// A clone shares the bytes.
 #[derive(Clone)]
 pub struct Record {
+    kind: Kind,
     author: HostId,
     version: Version,
     bytes: Arc<[u8]>,
@@ -176,6 +219,7 @@ pub enum RecordError {
 
 /// The fields of an encoded record, before anything vouches for them.
 struct Fields<'a> {
+    kind: Kind,
     signed: &'a [u8],
     public_key: &'a [u8; KEY_LEN],
     seq: u64,
@@ -186,16 +230,20 @@ struct Fields<'a> {
 impl<'a> Fields<'a> {
     fn split(bytes: &'a [u8]) -> Result<Self, RecordError> {
         use RecordError::{Format, Length};
-        let rest = bytes.strip_prefix(FORMAT).ok_or(Format)?;
+        let (kind, rest) = [Kind::Value, Kind::Session]
+            .into_iter()
+            .find_map(|kind| Some((kind, bytes.strip_prefix(kind.format())?)))
+            .ok_or(Format)?;
         let (public_key, rest) = rest.split_first_chunk().ok_or(Length)?;
         let (seq, rest) = rest.split_first_chunk().ok_or(Length)?;
         let (value, signature) = rest.split_last_chunk().ok_or(Length)?;
 
-        if value.len() > Record::MAX_VALUE_LEN {
+        if !kind.allows(value) {
             return Err(Length);
         }
 
         Ok(Self {
+            kind,
             signed: &bytes[..bytes.len() - SIGNATURE_LEN],
             public_key,
             seq: u64::from_be_bytes(*seq),
@@ -207,7 +255,7 @@ impl<'a> Fields<'a> {
 
 impl Record {
     pub const MAX_VALUE_LEN: usize = 1024;
-    pub const MAX_LEN: usize = VALUE_START + Self::MAX_VALUE_LEN + SIGNATURE_LEN;
+    pub const MAX_LEN: usize = Kind::Value.value_start() + Self::MAX_VALUE_LEN + SIGNATURE_LEN;
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         let fields = Fields::split(bytes)?;
@@ -216,6 +264,7 @@ impl Record {
             .map_err(|_| RecordError::Signature)?;
 
         Ok(Self {
+            kind: fields.kind,
             author: HostId::of(fields.public_key),
             version: Version::of(fields.seq, fields.value),
             bytes: bytes.into(),
@@ -226,6 +275,7 @@ impl Record {
     #[cfg(kani)]
     pub(crate) fn unsigned(author: HostId, version: Version) -> Self {
         Self {
+            kind: Kind::Value,
             author,
             version,
             bytes: Arc::new([]),
@@ -234,6 +284,10 @@ impl Record {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     pub fn author(&self) -> HostId {
@@ -245,15 +299,14 @@ impl Record {
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.bytes[VALUE_START..self.bytes.len() - SIGNATURE_LEN]
+        &self.bytes[self.kind.value_start()..self.bytes.len() - SIGNATURE_LEN]
     }
 }
-
-const VALUE_START: usize = FORMAT.len() + KEY_LEN + size_of::<u64>();
 
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Record")
+            .field("kind", &self.kind)
             .field("author", &self.author)
             .field("seq", &self.version.seq)
             .field("value", &self.value().escape_ascii().to_string())
@@ -261,7 +314,7 @@ impl fmt::Debug for Record {
     }
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = digest::Context::new(&SHA256);
     parts.iter().for_each(|part| hash.update(part));
     let hash = hash.finish();
@@ -280,7 +333,7 @@ mod proofs {
     /// No bytes make the parser panic, and every field it returns is where the
     /// format says, so nothing in a record goes unread.
     #[kani::proof]
-    #[kani::unwind(26)]
+    #[kani::unwind(27)]
     fn a_record_splits_into_exactly_its_fields() {
         let bytes: [u8; Record::MAX_LEN + 1] = kani::any();
         let len: usize = kani::any_where(|len| *len <= bytes.len());
@@ -288,26 +341,30 @@ mod proofs {
 
         match Fields::split(bytes) {
             Ok(fields) => {
+                let format = fields.kind.format();
+                let start = fields.kind.value_start();
                 let value_len = fields.value.len();
-                assert!(value_len <= Record::MAX_VALUE_LEN);
-                assert_eq!(len, VALUE_START + value_len + SIGNATURE_LEN);
-                assert_eq!(fields.signed.len(), VALUE_START + value_len);
+                assert!(bytes.starts_with(format));
+                assert!(fields.kind.allows(fields.value));
+                assert_eq!(len, start + value_len + SIGNATURE_LEN);
+                assert_eq!(fields.signed.len(), start + value_len);
                 assert_eq!(fields.signed.as_ptr(), bytes.as_ptr());
-                assert_eq!(fields.public_key.as_ptr(), bytes[FORMAT.len()..].as_ptr());
+                assert_eq!(fields.public_key.as_ptr(), bytes[format.len()..].as_ptr());
                 assert_eq!(
                     fields.seq.to_be_bytes(),
-                    bytes[FORMAT.len() + KEY_LEN..VALUE_START]
+                    bytes[format.len() + KEY_LEN..start]
                 );
-                assert_eq!(fields.value.as_ptr(), bytes[VALUE_START..].as_ptr());
+                assert_eq!(fields.value.as_ptr(), bytes[start..].as_ptr());
                 assert_eq!(
                     fields.signature.as_ptr(),
-                    bytes[VALUE_START + value_len..].as_ptr()
+                    bytes[start + value_len..].as_ptr()
                 );
             }
             Err(RecordError::Length) => {}
             Err(e) => {
                 assert_eq!(e, RecordError::Format);
-                assert!(!bytes.starts_with(FORMAT));
+                assert!(!bytes.starts_with(Kind::Value.format()));
+                assert!(!bytes.starts_with(Kind::Session.format()));
             }
         }
     }

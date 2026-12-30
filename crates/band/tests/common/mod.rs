@@ -88,10 +88,16 @@ impl Host {
             .expect("a line ends in an address")
     }
 
+    /// A daemon that syncs every second.
     pub fn daemon(&self, members: &Path) -> Command {
+        self.daemon_every("1", members)
+    }
+
+    pub fn daemon_every(&self, seconds: &str, members: &Path) -> Command {
         let mut command = band();
         command.arg("run").arg("--home").arg(&self.home);
         command.arg("--members").arg(members);
+        command.arg(format!("--sync-every={seconds}"));
         command
     }
 
@@ -152,16 +158,31 @@ impl Host {
         stdout(&output).trim().parse().expect("a sequence number")
     }
 
-    /// What this host's daemon knows of `about`: `<sequence> <value>` or `-`.
-    pub fn record_of(&self, about: &Host) -> String {
+    /// What this host's daemon knows of `about`: whether it is up, and then
+    /// `<sequence> <value>` or `-`.
+    fn view_of(&self, about: &Host) -> [String; 2] {
         let output = self.ask("records", &[]);
         assert!(output.status.success(), "{output:?}");
+        let output = stdout(&output);
+        let mut fields = line_about(&output, about).splitn(3, ' ').skip(1);
 
-        line_about(&stdout(&output), about)
-            .split_once(' ')
-            .expect("a record follows the ID")
-            .1
-            .to_owned()
+        [(); 2].map(|()| fields.next().expect("three fields").to_owned())
+    }
+
+    pub fn record_of(&self, about: &Host) -> String {
+        let [_, record] = self.view_of(about);
+        record
+    }
+
+    pub fn liveness_of(&self, about: &Host) -> String {
+        let [liveness, _] = self.view_of(about);
+        liveness
+    }
+
+    pub fn eventually_sees(&self, about: &Host, expected: &str) {
+        eventually(&format!("a host is seen as {expected}"), || {
+            (self.liveness_of(about) == expected).then_some(())
+        });
     }
 
     pub fn eventually_knows(&self, about: &Host, expected: &str) {

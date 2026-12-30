@@ -1,11 +1,11 @@
 //! Brings two registries level over one stream.
 //!
 //! Both ends run the same code. Each sends its digest, reads the other's, and
-//! then sends the records that the other lacks. Every message is a frame: a
-//! 4-byte big-endian length, then that many bytes. An empty frame ends the
-//! records.
+//! then sends the records that the other lacks. The digests also carry every
+//! host's latest heartbeat. Every message is a frame: a 4-byte big-endian
+//! length, then that many bytes. An empty frame ends the records.
 //!
-//! Version 0 promises records in the one format that `band_core` knows. A new
+//! Version 1 promises records in the formats that `band_core` knows. A new
 //! format needs a new version, so that hosts which cannot read it are never
 //! sent it.
 
@@ -20,7 +20,7 @@ use tokio::{
 };
 
 /// Names this protocol and its version when a connection opens.
-pub const ALPN: &[u8] = b"band/sync/0";
+pub const ALPN: &[u8] = b"band/sync/1";
 
 /// The largest band that may sync. Every sync carries a digest of the whole
 /// band each way, so a larger one needs another way to compare.
@@ -44,6 +44,7 @@ pub async fn exchange(
         read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)),
     )?;
     let theirs = Digest::decode(&theirs)?;
+    lock(registry).hear_all(&theirs);
     let mut missing = lock(registry).missing_from(&theirs);
     // A host that has just started asks many others at once. In a fixed order
     // they would all send it the same records first.
@@ -61,6 +62,8 @@ pub async fn exchange(
             let frame = read_frame(&mut receive, Record::MAX_LEN).await?;
 
             if frame.is_empty() {
+                // The heartbeats of sessions that have only now arrived.
+                lock(registry).hear_all(&theirs);
                 return Ok(());
             }
 

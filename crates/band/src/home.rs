@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
-use band_core::{Record, WorkingKey};
+use anyhow::{Context, Result, bail, ensure};
+use band_core::{Kind, Record, WorkingKey};
 use iroh::SecretKey;
 use tokio::net::{UnixListener, UnixStream};
 
@@ -150,6 +150,11 @@ impl LockedHome {
         };
         let record = Record::decode(&bytes)
             .with_context(|| format!("{} does not hold a valid record", path.display()))?;
+        ensure!(
+            record.kind() == Kind::Value,
+            "{} holds the start of a session, not a published value",
+            path.display()
+        );
 
         Ok(Some(record))
     }
