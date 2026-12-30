@@ -157,7 +157,7 @@
 
 <div class="masthead">
   <h1 class="title">Principles &amp; Design</h1>
-  <p class="post-meta">band · draft of 30 December 2026 · steps 1, 2 and 4 are built</p>
+  <p class="post-meta">band · draft of 30 December 2026 · steps 1, 2, 4 and 5 are built</p>
 </div>
 
 <section id="background">
@@ -275,7 +275,7 @@
   <li><strong>The working key</strong> does the routine signing, because SLH-DSA signatures are slow to make and large, at about 30 KB or more each. It is short-lived, and the identity key certifies it.</li>
   <li><strong>The Ed25519 key</strong> is the name iroh gives an endpoint. Band uses it to route, not to prove who a host is.</li>
 </ul>
-<p>When a connection opens, the host proves who it is by signing a value unique to that session (the TLS exporter value) with its working key. This needs no fork of iroh. iroh <a href="https://www.iroh.computer/blog/iroh-1-7-0">plans its own post-quantum identity</a> for version 2.0, which may replace this step.</p>
+<p>When a connection opens, the host proves who it is by signing a value unique to that connection (the TLS exporter value) with its working key. This needs no fork of iroh. iroh <a href="https://www.iroh.computer/blog/iroh-1-7-0">plans its own post-quantum identity</a> for version 2.0, which may replace this step.</p>
 <p>Both ends must use SECP384R1MLKEM1024 to exchange keys. It combines a classical scheme with a post-quantum one at the highest security category. Heartbeats cost less than signatures: a host signs the end of a hash chain once, and each heartbeat reveals one more 32-byte link.</p>
 
 <h4>Nix</h4>
@@ -293,7 +293,7 @@
   <li><strong>Signed record:</strong> a host can write and verify a statement about itself, signed with ML-DSA-87. There is no identity key yet, so for now a host’s ID is the hash of its working key.</li>
   <li><strong>Admission:</strong> the root certifies members, and only a member’s records count. Until then the members file decides.</li>
   <li><strong>Sync:</strong> every 30 seconds, each host syncs with another, and with each of them in turn. The two compare the versions they hold for each author, and each sends what the other lacks. News does not wait: a host that learns some syncs with 4 random hosts at once. Only a host’s own record goes to its disk; it relearns the rest. Each sync lists the whole band, so for now a band has at most 1,000 hosts.</li>
-  <li><strong>Liveness:</strong> a host that starts signs a session, apart from its published record, and then shows a heartbeat at each interval. A host that is quiet for 6 intervals is dialed, and is silent if it does not answer. One that stops on purpose reveals the chain’s secret, which says that it has left. Steps 1 to 5 yield the live member view.</li>
+  <li><strong>Liveness:</strong> a host that starts signs a session, apart from its published record, and then shows a heartbeat at each interval. A host that is quiet for 6 intervals, its own or the observer’s, whichever are longer, is dialed, and is silent if it does not answer. One that stops on purpose reveals the chain’s secret, which says that it has left. Steps 1 to 5 yield the live member view.</li>
   <li><strong>Watch:</strong> other programs on the host can follow changes through a local socket API.</li>
   <li><strong>Rank and soft claims:</strong> hosts can run about N copies of a service without a quorum.</li>
   <li><strong>The register:</strong> first with a single voter behind a trait, then replicated.</li>
@@ -308,7 +308,7 @@
 <ul>
   <li><strong>When does a one-off command release its claim?</strong> <code>systemctl reboot</code> returns before the host goes down, so releasing when the command exits would let two hosts reboot at once. Releasing by expiry recovers by itself, but a slow boot lets a second host go down, and a bad update keeps spreading. Releasing once the host is back up is safe, and a host that never returns stops the rollout until someone clears its claim. Working answer: release on exit by default, and once the host is back up for reboots, as <a href="https://coreos.github.io/zincati/development/fleetlock/protocol/">FleetLock</a> does.</li>
   <li><strong>Can everything reach security category 5, the highest?</strong> The key exchange already does, and so does the working key, which uses <a href="https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf">ML-DSA-87</a>. The identity key will. Four gaps remain. Hosts prefer AES-256 for traffic but cannot require it, because iroh 1.7 and rustls 0.23 insist that AES-128 (category 1) is also offered. A <a href="https://github.com/rustls/rustls/pull/3559">proposed rustls change</a> removes that rule. A 32-byte hash resists forgery at that level but not collisions, which need 64 bytes. iroh’s Ed25519 key is not post-quantum, so it must never be the only proof of identity. Any relay must accept the same key exchange.</li>
-  <li><strong>Should the sync interval change at runtime?</strong> Each host sets its own when it starts. At 30 s, an idle host sends an estimated 3.5 GB a month in a band of 100 and 27 GB in a band of 1,000. Hosts that differ dial each other more often but do not call each other silent. A register could hold one interval for the whole band, once there are voters.</li>
+  <li><strong>Should the sync interval change at runtime?</strong> Each host sets its own when it starts. At 30 s, an idle host sent the equivalent of 3.8 GB a month in a test band of 100, which suggests about 28 GB in a band of 1,000. Each piece of news costs every host about as much as 4 more intervals. Hosts that differ dial each other more often but do not call each other silent. A register could hold one interval for the whole band, once there are voters.</li>
   <li><strong>Who watches a lease?</strong> A dead host takes minutes to be called silent, and a lease may last 30 s. Working answer: hosts that wait for a lease watch the voters, not the gossip.</li>
   <li><strong>What may a host do that is cut off?</strong> It finds everyone else silent, so it could start every soft-claimed service itself. If it takes no new soft claims while most of the band looks silent, then the survivors of a real majority failure hold back too.</li>
   <li><strong>Who notices a broken service on a live host?</strong> Heartbeats show only that the daemon runs. Working answer: a separate health check. A restart also shows as leaving and returning, so whoever acts on a departure should first wait a moment.</li>
