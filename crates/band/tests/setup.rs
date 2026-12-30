@@ -61,8 +61,12 @@ fn keygen_works_under_a_directory_that_it_may_not_read() {
     let home = parent.join("band");
     fs::create_dir_all(&home).unwrap();
     fs::set_permissions(&parent, Permissions::from_mode(0o311)).unwrap();
-    let init = band().args(["init", "--home"]).arg(&home).output().unwrap();
-    assert!(init.status.success(), "{init:?}");
+    let keygen = band()
+        .args(["keygen", "--home"])
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success(), "{keygen:?}");
     fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -72,8 +76,14 @@ fn keygen_finishes_what_a_crash_left_half_done() {
     let home = dir.path().join("home");
     fs::create_dir(&home).unwrap();
     fs::write(home.join("ml-dsa-87.new"), b"cut sho").unwrap();
-    let init = || band().args(["init", "--home"]).arg(&home).output().unwrap();
-    let first = init();
+    let keygen = || {
+        band()
+            .args(["keygen", "--home"])
+            .arg(&home)
+            .output()
+            .unwrap()
+    };
+    let first = keygen();
     assert!(first.status.success(), "{first:?}");
     assert_eq!(stdout(&keygen()), stdout(&first));
 }
