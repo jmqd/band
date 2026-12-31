@@ -12,7 +12,7 @@ use band_core::{
     interval::Interval,
     ping,
     record::{Announcement, Record},
-    registry::Registry,
+    registry::{Merged, Registry},
 };
 
 /// Signed once and kept, because signing again gives other bytes.
@@ -74,8 +74,9 @@ fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
     let now = WallTime::from_millis(TIME);
     let secret = |byte| Secret::from_random([byte; 32]);
     let mut heart = Heart::open(key, &mut registry, every, now, secret(9));
-    assert!(
-        !registry.merge(session, WallTime::from_millis(TIME)),
+    assert_eq!(
+        registry.merge(session, WallTime::from_millis(TIME)),
+        Merged::NotNewer,
         "not the session that was kept"
     );
 

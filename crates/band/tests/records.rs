@@ -5,12 +5,18 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
 
-use band_core::{clock::WallTime, identity::WorkingKey, payload::Payload, registry::Registry};
+use band_core::{
+    announcer::Announcer, clock::WallTime, identity::WorkingKey, payload::Payload,
+    registry::Registry,
+};
 use common::{Host, Running, eventually, hosts, members, stderr, stdout};
 use tempfile::TempDir;
 
@@ -166,7 +172,8 @@ fn a_host_whose_announcements_are_dated_ahead_of_its_clock_says_so() {
     let key = WorkingKey::from_seed(&seed.try_into().unwrap());
     let in_2099 = WallTime::from_millis(4_070_908_800_000);
     let payload = Payload::new("from the future").unwrap();
-    let saved = Registry::new([key.id()]).next_announcement(&key, in_2099, payload);
+    let nothing = Registry::new([key.id()]);
+    let saved = Announcer::new(Arc::new(key)).sign(&nothing, in_2099, payload);
     fs::write(ahead.home.join("announcement"), saved.as_bytes()).unwrap();
 
     let logs = [0, 1].map(|n| dir.path().join(format!("log-{n}")));
@@ -209,6 +216,30 @@ fn a_host_outside_the_band_neither_learns_nor_teaches() {
     assert_eq!(stranger.record_of(&member), "-");
     let known = member.ask("members", &[]);
     assert!(!stdout(&known).contains(stranger.id()));
+}
+
+/// Its records come again at every sync, but the log should say so once.
+#[test]
+fn a_host_that_is_missing_from_one_members_file_is_reported_there_once() {
+    let dir = TempDir::new().unwrap();
+    let [added, updated, behind]: [Host; 3] = hosts(&dir);
+    let new = members(&dir, "new", &[&added, &updated, &behind]);
+    let old = members(&dir, "old", &[&updated, &behind]);
+    let log = dir.path().join("log");
+    let _running = [
+        added.run(&new),
+        updated.run(&new),
+        Running::start(behind.daemon(&old).stderr(File::create(&log).unwrap())),
+    ];
+
+    added.announce("hello");
+    updated.eventually_knows(&added, "hello");
+    let line = format!("{} lists {} as a member", updated.id(), added.id());
+    let lines = || fs::read_to_string(&log).unwrap().matches(&line).count();
+    eventually("the mismatch is reported", || (lines() > 0).then_some(()));
+    // Several more syncs bring the same records.
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(lines(), 1);
 }
 
 #[test]

@@ -20,11 +20,13 @@
 //! - [`liveness`]: how a host judges whether another is up
 //! - [`registry`]: what one host knows about every member
 //! - [`heart`]: this host's open session, which its heartbeats come from
+//! - [`announcer`]: this host's announcements, each dated after the last
 //!
 //! Bytes from outside are parsed once, where they come in. A type here keeps
 //! its promise from the moment it exists, so nothing checks it again. What
 //! another host only claims has a type that says so, until it is proven.
 
+pub mod announcer;
 pub mod chain;
 pub mod clock;
 pub mod digest;

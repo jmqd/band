@@ -2,6 +2,7 @@
 //! cut short, or in the hands of someone hostile.
 
 use std::{
+    collections::BTreeSet,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
@@ -9,8 +10,16 @@ use std::{
 use anyhow::Result;
 use band::sync::{ALPN, exchange, lock};
 use band_core::{
-    chain::Secret, clock::WallTime, heart::Heart, identity::WorkingKey, interval::Interval,
-    liveness::Liveness, payload::Payload, record::Announcement, registry::Registry,
+    announcer::Announcer,
+    chain::Secret,
+    clock::WallTime,
+    heart::Heart,
+    identity::{HostId, WorkingKey},
+    interval::Interval,
+    liveness::Liveness,
+    payload::Payload,
+    record::Announcement,
+    registry::Registry,
 };
 use proptest::{
     collection::vec,
@@ -33,9 +42,10 @@ static RECORDS: LazyLock<Vec<Announcement>> = LazyLock::new(|| {
 
 static EVERY: LazyLock<Interval> = LazyLock::new(|| "1".parse().expect("a second"));
 
-fn announce(key: &WorkingKey, time: u64, payload: &'static [u8]) -> Announcement {
+fn announce(key: &Arc<WorkingKey>, time: u64, payload: &'static [u8]) -> Announcement {
     let payload = Payload::new(payload).expect("it is short");
-    Registry::new([key.id()]).next_announcement(key, WallTime::from_millis(time), payload)
+    let nothing = Registry::new([key.id()]);
+    Announcer::new(key.clone()).sign(&nothing, WallTime::from_millis(time), payload)
 }
 
 fn unused() -> Secret {
@@ -126,7 +136,12 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 
 /// Syncs the first two hosts over a pipe that holds `width` bytes. The first
 /// reads only `cut` bytes before the connection breaks.
-fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Result<()>; 2] {
+fn sync(
+    a: &Mutex<Registry>,
+    b: &Mutex<Registry>,
+    width: usize,
+    cut: u64,
+) -> [Result<BTreeSet<HostId>>; 2] {
     run(async {
         let (near, far) = duplex(width);
         // Each future owns its end, so that when one gives up the other sees
@@ -303,8 +318,10 @@ fn heartbeats_get_through_even_if_no_record_does() {
 /// few records from all of them.
 #[test]
 fn two_hosts_that_are_cut_off_have_sent_different_records() {
-    let keys: Vec<_> = (0..40).map(|n| WorkingKey::from_seed(&[n; 32])).collect();
-    let empty = || Registry::new(keys.iter().map(WorkingKey::id));
+    let keys: Vec<_> = (0..40)
+        .map(|n| Arc::new(WorkingKey::from_seed(&[n; 32])))
+        .collect();
+    let empty = || Registry::new(keys.iter().map(|key| key.id()));
     let mut full = empty();
 
     for key in &keys {
@@ -323,6 +340,23 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
         asking.into_inner().unwrap().digest()
     });
     assert_ne!(got[0], got[1]);
+}
+
+#[test]
+fn a_host_learns_whom_only_the_other_lists_as_a_member() {
+    let [ours, theirs] = [&KEYS[..2], &KEYS[..]]
+        .map(|keys| Mutex::new(Registry::new(keys.iter().map(|key| key.id()))));
+
+    for key in &*KEYS {
+        lock(&theirs).merge(announce(key, 1, b"up"), ANY_TIME);
+    }
+
+    let [here, there] = sync(&ours, &theirs, 1 << 16, u64::MAX);
+    assert_eq!(
+        here.unwrap(),
+        KEYS[2..].iter().map(|key| key.id()).collect()
+    );
+    assert!(there.unwrap().is_empty());
 }
 
 #[test]

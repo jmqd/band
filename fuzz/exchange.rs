@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use arbitrary::Arbitrary;
 use band::sync::{exchange, lock};
 use band_core::{
+    announcer::Announcer,
     chain::Secret,
     clock::WallTime,
     digest::Digest,
@@ -45,7 +46,8 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
             let secret = |byte| Secret::from_random([byte; 32]);
             let payload = Payload::new("payload").expect("it is short");
             let mut host = Registry::new([key.id()]);
-            records.push(host.next_announcement(key, now, payload).into());
+            let announcement = Announcer::new(key.clone()).sign(&host, now, payload);
+            records.push(announcement.into());
             let every = "1".parse().expect("a second");
             let mut heart = Heart::open(key.clone(), &mut host, every, now, secret(number));
             let nothing = Digest::decode(&[]).expect("an empty digest");

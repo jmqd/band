@@ -1,11 +1,12 @@
 //! What the smallest types promise to everything built on them.
 
 use std::{
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, UNIX_EPOCH},
 };
 
 use band_core::{
+    announcer::Announcer,
     clock::{Timestamp, WallTime},
     identity::WorkingKey,
     interval::Interval,
@@ -17,12 +18,12 @@ use proptest::{collection::vec, prelude::*};
 /// The last millisecond of the year 9999.
 const LAST_DATE: u64 = 253_402_300_799_999;
 
-static KEY: LazyLock<WorkingKey> = LazyLock::new(|| WorkingKey::from_seed(&[7; 32]));
+static KEY: LazyLock<Arc<WorkingKey>> = LazyLock::new(|| Arc::new(WorkingKey::from_seed(&[7; 32])));
 
 /// The time of the next thing a host says, if it knows what `registry` holds.
 fn next(registry: &mut Registry, now: u64) -> Timestamp {
     let payload = Payload::new("tick").expect("it is short");
-    let next = registry.next_announcement(&KEY, WallTime::from_millis(now), payload);
+    let next = Announcer::new(KEY.clone()).sign(registry, WallTime::from_millis(now), payload);
     let time = next.time();
     registry.merge(next, WallTime::from_millis(now));
     time
@@ -76,6 +77,22 @@ proptest! {
             prop_assert!(Some(next) > last, "not after the last");
             last = Some(next);
         }
+    }
+
+    #[test]
+    fn no_two_announcements_share_a_time_even_if_none_is_merged(
+        clock in vec(0..50u64, 2..8),
+    ) {
+        let registry = Registry::new([KEY.id()]);
+        let mut announcer = Announcer::new(KEY.clone());
+        let times: Vec<_> = clock
+            .into_iter()
+            .map(|now| {
+                let payload = Payload::new("tick").expect("it is short");
+                announcer.sign(&registry, WallTime::from_millis(now), payload).time()
+            })
+            .collect();
+        prop_assert!(times.is_sorted_by(|a, b| a < b), "{times:?}");
     }
 
     #[test]

@@ -34,13 +34,12 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use crate::{
-    clock::{Timestamp, WallTime},
+    clock::WallTime,
     digest::{Digest, Held},
     heartbeat::{ClaimedHeartbeat, Heartbeat},
-    identity::{HostId, WorkingKey},
+    identity::HostId,
     interval::Interval,
     liveness::{Detector, Liveness, QUIET_LIMIT},
-    payload::Payload,
     record::{Announcement, Record, Session},
 };
 
@@ -48,6 +47,17 @@ use crate::{
 pub struct Registry {
     members: BTreeMap<HostId, Member>,
     news: bool,
+}
+
+/// What became of a record that a registry was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Merged {
+    Kept,
+    /// The registry holds this one, or one that replaces it.
+    NotNewer,
+    /// Its author is not a member here. Whoever sent it sees that otherwise,
+    /// and sends it again at every sync.
+    NotAMember,
 }
 
 /// What a host knows of one member.
@@ -146,21 +156,21 @@ impl Registry {
     }
 
     /// Keeps `record` if its author is a member and it is newer than the one
-    /// held. Otherwise changes nothing and returns false.
+    /// held. Otherwise changes nothing.
     ///
     /// Here and below, `now` is when this arrived. It is kept only to show how
     /// long ago the author was last known to be up.
-    pub fn merge(&mut self, record: impl Into<Record>, now: WallTime) -> bool {
+    pub fn merge(&mut self, record: impl Into<Record>, now: WallTime) -> Merged {
         let record = record.into();
 
         let Some(member) = self.members.get_mut(&record.author()) else {
-            return false;
+            return Merged::NotAMember;
         };
 
         match record {
             Record::Announcement(announcement) => {
                 if !announcement.version().replaces(member.held().announcement) {
-                    return false;
+                    return Merged::NotNewer;
                 }
 
                 self.news = true;
@@ -170,7 +180,7 @@ impl Registry {
                 let held = member.held().session();
 
                 if !record.version().replaces(held) {
-                    return false;
+                    return Merged::NotNewer;
                 }
 
                 // A host known to be up has only renewed its session, and
@@ -190,7 +200,7 @@ impl Registry {
             }
         }
 
-        true
+        Merged::Kept
     }
 
     /// Takes in what may be a sign of life of `id`, unless it is old, false or
@@ -259,21 +269,6 @@ impl Registry {
     /// or goes.
     pub fn take_news(&mut self) -> bool {
         std::mem::take(&mut self.news)
-    }
-
-    /// Signs `payload` as the next announcement of the host whose key this is,
-    /// which makes it newer than the one held.
-    ///
-    /// Merge the result before asking for another, or the two may get the same
-    /// time. To survive a crash, save it before that.
-    pub fn next_announcement(
-        &self,
-        key: &WorkingKey,
-        now: WallTime,
-        payload: Payload,
-    ) -> Announcement {
-        let last = self.announcement(&key.id()).map(Announcement::time);
-        Announcement::sign(key, Timestamp::after(last, now), payload)
     }
 
     pub fn is_member(&self, id: &HostId) -> bool {

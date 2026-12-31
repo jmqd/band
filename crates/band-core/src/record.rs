@@ -121,8 +121,7 @@ pub struct Announcement {
 
 impl Announcement {
     /// `time` must be later than that of the host's last announcement, which
-    /// [`Registry::next_announcement`](crate::registry::Registry::next_announcement)
-    /// sees to.
+    /// [`Announcer`](crate::announcer::Announcer) sees to.
     pub(crate) fn sign(key: &WorkingKey, time: Timestamp, payload: Payload) -> Self {
         let envelope = Envelope::seal(key, Kind::Announcement, time, payload.as_bytes());
         Self { envelope, payload }

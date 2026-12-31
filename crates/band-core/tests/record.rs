@@ -1,9 +1,10 @@
 //! What a signed record promises to a host that receives one from a stranger.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use band_core::{
+    announcer::Announcer,
     clock::WallTime,
     identity::{HostId, WorkingKey},
     payload::Payload,
@@ -14,14 +15,15 @@ use proptest::{collection::vec, prelude::*, sample::Index};
 
 const SEED: [u8; 32] = [7; 32];
 
-static KEY: LazyLock<WorkingKey> = LazyLock::new(|| WorkingKey::from_seed(&SEED));
+static KEY: LazyLock<Arc<WorkingKey>> = LazyLock::new(|| Arc::new(WorkingKey::from_seed(&SEED)));
 
 fn payload() -> impl Strategy<Value = Payload> {
     vec(any::<u8>(), 0..=Payload::MAX_LEN).prop_map(|bytes| Payload::new(bytes).expect("it fits"))
 }
 
 fn sign(now: u64, payload: Payload) -> Announcement {
-    Registry::new([KEY.id()]).next_announcement(&KEY, WallTime::from_millis(now), payload)
+    let nothing = Registry::new([KEY.id()]);
+    Announcer::new(KEY.clone()).sign(&nothing, WallTime::from_millis(now), payload)
 }
 
 fn announcement() -> impl Strategy<Value = Announcement> {

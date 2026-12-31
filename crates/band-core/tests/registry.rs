@@ -3,16 +3,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use band_core::{
+    announcer::Announcer,
     clock::WallTime,
     digest::Digest,
     identity::{HostId, WorkingKey},
     payload::Payload,
     record::Announcement,
-    registry::Registry,
+    registry::{Merged, Registry},
     version::Version,
 };
 use proptest::{collection::vec, prelude::*};
@@ -23,8 +24,8 @@ const TIMES: u64 = 4;
 /// When a record arrives makes no difference to any of these laws.
 const ANY_TIME: WallTime = WallTime::from_millis(1);
 
-static KEYS: LazyLock<[WorkingKey; HOSTS]> =
-    LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
+static KEYS: LazyLock<[Arc<WorkingKey>; HOSTS]> =
+    LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
 /// Records of every host, with two different payloads for each time: the
 /// second stands for a host that uses a time twice.
@@ -37,13 +38,13 @@ static RECORDS: LazyLock<Vec<Announcement>> = LazyLock::new(|| {
 });
 
 /// What the host would sign if it knew of nothing it had signed before.
-fn sign(key: &WorkingKey, now: u64, payload: &'static str) -> Announcement {
+fn sign(key: &Arc<WorkingKey>, now: u64, payload: &'static str) -> Announcement {
     let payload = Payload::new(payload).expect("it is short");
-    empty().next_announcement(key, WallTime::from_millis(now), payload)
+    Announcer::new(key.clone()).sign(&empty(), WallTime::from_millis(now), payload)
 }
 
 fn empty() -> Registry {
-    Registry::new(KEYS.iter().map(WorkingKey::id))
+    Registry::new(KEYS.iter().map(|key| key.id()))
 }
 
 fn holding<'a>(records: impl IntoIterator<Item = &'a Announcement>) -> Registry {
@@ -107,10 +108,10 @@ proptest! {
         let to_right = left.missing_from(&right.digest());
         let to_left = right.missing_from(&left.digest());
         for record in to_right {
-            prop_assert!(right.merge(record, ANY_TIME), "sent for nothing");
+            prop_assert_eq!(right.merge(record, ANY_TIME), Merged::Kept, "sent for nothing");
         }
         for record in to_left {
-            prop_assert!(left.merge(record, ANY_TIME), "sent for nothing");
+            prop_assert_eq!(left.merge(record, ANY_TIME), Merged::Kept, "sent for nothing");
         }
 
         let both = greatest(a.iter().chain(&b));
@@ -149,8 +150,9 @@ proptest! {
 #[test]
 fn a_record_from_outside_the_band_changes_nothing() {
     let mut registry = empty();
-    let stranger = WorkingKey::from_seed(&[99; 32]);
-    registry.merge(sign(&stranger, 1, "let me in"), ANY_TIME);
+    let stranger = Arc::new(WorkingKey::from_seed(&[99; 32]));
+    let merged = registry.merge(sign(&stranger, 1, "let me in"), ANY_TIME);
+    assert_eq!(merged, Merged::NotAMember);
     assert_eq!(
         registry
             .announcement(&stranger.id())
@@ -227,7 +229,9 @@ impl Band {
                 // The payload is unique, so a reused time is a real conflict.
                 let payload = Payload::new(self.announced.len().to_string()).expect("it is short");
                 let now = WallTime::from_millis(now);
-                let record = host.registry.next_announcement(key, now, payload);
+                // Each time, it knows only what is in its registry, as a
+                // daemon that has just started does.
+                let record = Announcer::new(key.clone()).sign(&host.registry, now, payload);
                 host.disk = Some(record.clone());
                 host.registry.merge(record.clone(), ANY_TIME);
                 self.announced.push(record);

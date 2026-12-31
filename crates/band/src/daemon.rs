@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::Write,
     net::SocketAddr,
@@ -14,6 +14,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use band::sync::{self, exchange, lock, now};
 use band_core::{
+    announcer::Announcer,
     chain::Secret,
     clock::Timestamp,
     heart::Heart,
@@ -22,7 +23,7 @@ use band_core::{
     liveness::Liveness,
     payload::Payload,
     ping::{self, PING, PONG},
-    registry::Registry,
+    registry::{Merged, Registry},
 };
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -89,9 +90,9 @@ const MAX_HANDSHAKES: usize = 200;
 const NOT_A_MEMBER: u32 = 1;
 
 struct Daemon {
-    /// Held for the whole of each announcement, so that every record gets its
-    /// own time. It has its own lock so that a slow disk delays nothing else.
-    home: Mutex<LockedHome>,
+    /// Held for the whole of each announcement, so that the last one saved is
+    /// the newest. It has its own lock so that a slow disk delays nothing else.
+    announcing: Mutex<Announcing>,
     working_key: Arc<WorkingKey>,
     endpoint: Endpoint,
     members: Members,
@@ -100,6 +101,13 @@ struct Daemon {
     heart: Mutex<Heart>,
     checks: Semaphore,
     sync_every: Interval,
+    /// Hosts that another member lists and this one does not, once logged.
+    strangers: Mutex<BTreeSet<HostId>>,
+}
+
+struct Announcing {
+    announcer: Announcer,
+    home: LockedHome,
 }
 
 /// Runs until the process is told to stop.
@@ -144,7 +152,10 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
     );
 
     let daemon = Arc::new(Daemon {
-        home: Mutex::new(home),
+        announcing: Mutex::new(Announcing {
+            announcer: Announcer::new(working_key.clone()),
+            home,
+        }),
         working_key,
         endpoint,
         members,
@@ -152,6 +163,7 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
         heart: Mutex::new(heart),
         checks: Semaphore::new(MAX_CHECKS),
         sync_every,
+        strangers: Mutex::default(),
     });
     let mut tasks: JoinSet<()> = daemon
         .peers()
@@ -226,18 +238,18 @@ impl Daemon {
     /// it by gossip.
     fn announce(&self, payload: Payload) -> Result<Timestamp> {
         // Waiting would pile announcements up behind a disk that never answers.
-        let Ok(home) = self.home.try_lock() else {
+        let Ok(mut announcing) = self.announcing.try_lock() else {
             bail!("an earlier announcement is still being saved");
         };
 
-        let announcement =
-            lock(&self.registry).next_announcement(&self.working_key, now(), payload);
+        let Announcing { announcer, home } = &mut *announcing;
+        let announcement = announcer.sign(&lock(&self.registry), now(), payload);
         let time = announcement.time();
         // The disk comes first. If another host could see the announcement
         // before a crash lost it, this host might use the time again.
         home.save(&announcement)?;
         ensure!(
-            lock(&self.registry).merge(announcement, now()),
+            lock(&self.registry).merge(announcement, now()) == Merged::Kept,
             "the band had a later announcement of this host than its own disk; announce again"
         );
         warn_if_ahead(time);
@@ -430,7 +442,8 @@ impl Daemon {
     async fn sync(&self, member: &Member) -> Result<()> {
         let (connection, mut send, mut receive) = self.dial(member, sync::ALPN).await?;
         in_time("syncing", EXCHANGE_TIMEOUT, async {
-            exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
+            let strangers = exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
+            self.report(strangers, &member.id);
             // The other end finishes its stream only after it has everything,
             // so hanging up before then could discard records still in flight.
             receive.read_to_end(0).await?;
@@ -439,6 +452,23 @@ impl Daemon {
         .await?;
         connection.close(0u32.into(), b"done");
         Ok(())
+    }
+
+    /// Logs each host that `peer` lists as a member and this host does not. The
+    /// same ones come up at every sync, so each costs one line.
+    fn report(&self, strangers: BTreeSet<HostId>, peer: &HostId) {
+        let mut reported = lock(&self.strangers);
+
+        for stranger in strangers {
+            // No honest peer lists more hosts than a band can have.
+            if reported.len() < sync::MAX_MEMBERS && reported.insert(stranger) {
+                log(format_args!(
+                    "{peer} lists {stranger} as a member, and this host's \
+                     members file does not. This host ignores its records \
+                     until the files agree"
+                ));
+            }
+        }
     }
 
     /// Returns how long the answer took once the connection was open. In a
@@ -540,7 +570,9 @@ impl Daemon {
             let (mut send, mut receive) = connection.accept_bi().await?;
 
             if connection.alpn() == sync::ALPN {
-                exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
+                let strangers =
+                    exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
+                self.report(strangers, &member.id);
             } else {
                 pong(&mut send, &mut receive).await?;
             }

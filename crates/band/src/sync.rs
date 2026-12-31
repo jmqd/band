@@ -10,13 +10,18 @@
 //! sent it.
 
 use std::{
+    collections::BTreeSet,
     sync::{Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
 use band_core::{
-    clock::WallTime, digest::Digest, identity::HostId, record::Record, registry::Registry,
+    clock::WallTime,
+    digest::Digest,
+    identity::HostId,
+    record::Record,
+    registry::{Merged, Registry},
 };
 use rand::seq::SliceRandom;
 use tokio::{
@@ -32,7 +37,8 @@ pub const ALPN: &[u8] = b"band/sync/2";
 pub const MAX_MEMBERS: usize = 1_000;
 
 /// Returns once this host has every record that `peer`, at the other end, had
-/// to give, and has written every record that it lacked.
+/// to give, and has written every record that it lacked. What it returns are
+/// the hosts that are members to `peer` and not to this host.
 ///
 /// Records take effect as they arrive, so an exchange that breaks off still
 /// makes progress. Nothing here limits how long the other end may take.
@@ -41,7 +47,7 @@ pub async fn exchange(
     peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
-) -> Result<()> {
+) -> Result<BTreeSet<HostId>> {
     // Each step sends and receives at once. If both ends sent first, both
     // could fill the stream and wait forever for the other to read.
     let ours = lock(registry).digest().encode();
@@ -64,22 +70,31 @@ pub async fn exchange(
         write_frame(&mut send, &[]).await
     };
     let take = async {
+        let mut strangers = BTreeSet::new();
+
         loop {
             let frame = read_frame(&mut receive, Record::MAX_LEN).await?;
 
             if frame.is_empty() {
                 // The heartbeats of sessions that have only now arrived.
                 hear(registry, &theirs);
-                return Ok(());
+                return Ok(strangers);
             }
 
             let record = Record::decode(frame)?;
-            lock(registry).merge(record, now());
+            let author = record.author();
+
+            match lock(registry).merge(record, now()) {
+                Merged::Kept | Merged::NotNewer => {}
+                Merged::NotAMember => {
+                    strangers.insert(author);
+                }
+            }
         }
     };
-    try_join!(give, take)?;
+    let ((), strangers) = try_join!(give, take)?;
     lock(registry).answered(peer, now());
-    Ok(())
+    Ok(strangers)
 }
 
 /// Lets go of the lock after each heartbeat. The first one from a session can

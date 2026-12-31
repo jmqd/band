@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use band_core::{
+    announcer::Announcer,
     chain::{CHAIN_LEN, Secret},
     clock::WallTime,
     digest::Digest,
@@ -16,7 +17,7 @@ use band_core::{
     liveness::{Liveness, QUIET_LIMIT},
     payload::Payload,
     record::Announcement,
-    registry::Registry,
+    registry::{Merged, Registry},
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 
@@ -50,9 +51,9 @@ fn seconds(n: u32) -> Interval {
     Interval::from_millis(n * 1000).expect("it is in range")
 }
 
-fn announcement(key: &WorkingKey, payload: &'static str) -> Announcement {
+fn announcement(key: &Arc<WorkingKey>, payload: &'static str) -> Announcement {
     let payload = Payload::new(payload).expect("it is short");
-    empty().next_announcement(key, WallTime::from_millis(1), payload)
+    Announcer::new(key.clone()).sign(&empty(), WallTime::from_millis(1), payload)
 }
 
 /// Never gives the same one twice, as a daemon never does.
@@ -359,12 +360,12 @@ fn only_announcements_and_hosts_that_come_or_go_are_news() {
     };
 
     let up = announcement(&KEYS[0], "up");
-    assert!(is_news(&|registry| assert!(
-        registry.merge(up.clone(), ANY_TIME)
-    )));
-    assert!(!is_news(&|registry| assert!(
-        !registry.merge(up.clone(), ANY_TIME)
-    )));
+    assert!(is_news(&|registry| {
+        assert_eq!(registry.merge(up.clone(), ANY_TIME), Merged::Kept);
+    }));
+    assert!(!is_news(&|registry| {
+        assert_eq!(registry.merge(up.clone(), ANY_TIME), Merged::NotNewer);
+    }));
 
     let mut host = Host::start(0, 1);
     assert!(is_news(&|registry| tell(&host.registry, registry)));
