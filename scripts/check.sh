@@ -52,6 +52,11 @@ lint() {
 	ensure cargo fmt --check
 	ensure cargo clippy --locked --quiet --all-targets -- --deny warnings
 	ensure shellcheck scripts/*.sh
+	# Without `biased`, Tokio picks a branch at random, and a simulated run
+	# could not repeat. Clippy cannot see whether it is there.
+	grep -rnA1 'select! {$' crates/*/src | grep -vE 'select! \{$|biased;$|^--$' &&
+		err "a select! must start with biased;"
+	return 0
 }
 
 run_tests() {

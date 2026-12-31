@@ -35,8 +35,8 @@ pub(crate) async fn at_most<T>(
     step: impl Future<Output = T>,
 ) -> Option<T> {
     tokio::select! {
-        // What is done in time counts, even if the time is up as well.
         biased;
+        // What is done in time counts, even if the time is up as well.
         done = step => Some(done),
         () = timer.sleep(limit) => None,
     }

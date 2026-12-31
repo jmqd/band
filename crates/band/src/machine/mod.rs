@@ -170,6 +170,7 @@ impl Machine {
         let mut terminate = signal(SignalKind::terminate())?;
         let stop = async {
             tokio::select! {
+                biased;
                 result = tokio::signal::ctrl_c() => result.map_err(Into::into),
                 _ = terminate.recv() => Ok(()),
             }

@@ -48,6 +48,7 @@ async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: Stream<P>) -> Resu
 
     if name.trim_end() == "watch" {
         return tokio::select! {
+            biased;
             result = watch(daemon, &mut write) => result,
             // This ends when the other end hangs up.
             _ = read.read_to_end(&mut input) => Ok(()),

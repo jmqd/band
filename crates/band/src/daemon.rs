@@ -231,7 +231,6 @@ impl<P: Platform> Daemon<P> {
             .spawn_in(&mut running, self.clone().follow_news());
         self.tasks.spawn_in(&mut running, self.clone().settle());
         let result = tokio::select! {
-            // A fixed order, because a simulated run must repeat exactly.
             biased;
             result = stop => result,
             () = self.answer_calls() => Err(anyhow!("the network endpoint stopped")),

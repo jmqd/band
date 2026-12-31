@@ -10,6 +10,9 @@
 //! that breaks on command, a disk that loses power, and a clock that is wrong
 //! or jumps ahead whenever nothing is left to do. There, runs repeat exactly.
 //!
+//! Two libraries still roll dice of their own: aws-lc when it signs, and iroh
+//! for its connections. Nothing that Band decides depends on either.
+//!
 //! Each effect is a small trait of its own, so that what needs only a clock
 //! gets only a clock. `band_core` goes further: it has no effects at all, and
 //! takes the time and its secrets as plain values.
