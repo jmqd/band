@@ -19,6 +19,9 @@ use proptest::{
 };
 use tokio::io::{AsyncReadExt, duplex, split};
 
+/// For what does not depend on when a sign of life came.
+const ANY_TIME: WallTime = WallTime::from_millis(1);
+
 static KEYS: LazyLock<[Arc<WorkingKey>; 4]> =
     LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
@@ -56,7 +59,7 @@ static SESSIONS: LazyLock<Vec<Registry>> = LazyLock::new(|| {
                 shown.push(registry.clone());
             }
 
-            heart.leave(&mut registry, now, unused());
+            heart.stop(&mut registry, now, unused());
             shown.push(registry);
         }
     }
@@ -86,7 +89,7 @@ fn holding(records: &[Announcement]) -> Registry {
     let mut registry = Registry::new(KEYS.iter().map(|key| key.id()));
 
     for record in records {
-        registry.merge(record.clone());
+        registry.merge(record.clone(), ANY_TIME);
     }
 
     registry
@@ -96,11 +99,11 @@ fn both(a: &Registry, b: &Registry) -> Registry {
     let mut both = a.clone();
 
     for record in b.missing_from(&a.digest()) {
-        both.merge(record);
+        both.merge(record, ANY_TIME);
     }
 
     for (id, heartbeat) in b.digest().heartbeats() {
-        both.hear(id, heartbeat);
+        both.hear(id, heartbeat, ANY_TIME);
     }
 
     both
@@ -187,11 +190,11 @@ proptest! {
         before in registry(),
         pieces in vec(piece(), 0..6),
     ) {
-        let up_before = before.liveness(&KEYS[1].id());
+        let up_before = before.member(&KEYS[1].id()).unwrap().liveness;
         let mut expected = before.clone();
         for piece in &pieces {
             let Piece::Genuine(record) = piece else { break };
-            expected.merge(record.clone());
+            expected.merge(record.clone(), ANY_TIME);
         }
         let honest = pieces.iter().all(|piece| matches!(piece, Piece::Genuine(_)));
 
@@ -203,7 +206,7 @@ proptest! {
         let result = run(exchange(&registry, &peer, tokio::io::sink(), &sent[..]));
         prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
         // Only a peer that keeps to the protocol counts as up.
-        prop_assert!(honest || lock(&registry).liveness(&peer) == up_before);
+        prop_assert!(honest || lock(&registry).member(&peer).unwrap().liveness == up_before);
         prop_assert_eq!(lock(&registry).digest(), expected.digest());
     }
 }
@@ -263,7 +266,10 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
             }
 
             called.unanswered(&caller.id());
-            assert_eq!(called.liveness(&caller.id()), Liveness::Silent);
+            assert_eq!(
+                called.member(&caller.id()).unwrap().liveness,
+                Liveness::Silent
+            );
         }
 
         called.take_news();
@@ -275,7 +281,10 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
             result.unwrap();
         }
 
-        assert_eq!(lock(&called).liveness(&caller.id()), Liveness::Alive);
+        assert_eq!(
+            lock(&called).member(&caller.id()).unwrap().liveness,
+            Liveness::Alive
+        );
         assert!(lock(&called).take_news(), "returns: {returns}");
     }
 }
@@ -299,13 +308,13 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
     let mut full = empty();
 
     for key in &keys {
-        full.merge(announce(key, 1, b"up"));
+        full.merge(announce(key, 1, b"up"), ANY_TIME);
     }
 
     let ten = 10
         * full
             .iter()
-            .map(|(_, record)| record.map_or(0, |r| r.as_bytes().len() + 4))
+            .map(|(_, member)| member.announcement.map_or(0, |a| a.as_bytes().len() + 4))
             .max()
             .unwrap() as u64;
     let got = [(); 2].map(|()| {

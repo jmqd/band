@@ -7,7 +7,7 @@
 //! can work out the next one, so links need no signature.
 //!
 //! The secret itself is the last link of all. A host reveals it only to say
-//! that it is leaving.
+//! that it is stopping.
 
 use crate::{hash::Sha256, wire};
 

@@ -49,7 +49,7 @@ impl Heart {
         let (anchor, chain) = Chain::new(secret);
         let session = Session::sign(&key, time, Opening { anchor, every });
         let latest = Heartbeat::start(&session);
-        registry.merge(session);
+        registry.merge(session, now);
 
         Self {
             key,
@@ -72,25 +72,25 @@ impl Heart {
         if !self.is_superseded(registry)
             && let Some(link) = self.chain.reveal()
         {
-            return self.show(link, registry);
+            return self.show(link, registry, now);
         }
 
         *self = Self::open(self.key.clone(), registry, self.every, now, secret);
         let link = self.chain.reveal().expect("a new chain has links");
-        self.show(link, registry);
+        self.show(link, registry, now);
     }
 
-    /// Tells the band that this host is leaving on purpose.
-    pub fn leave(&mut self, registry: &mut Registry, now: WallTime, secret: Secret) {
+    /// Tells the band that this host is stopping on purpose.
+    pub fn stop(&mut self, registry: &mut Registry, now: WallTime, secret: Secret) {
         // After this, the session is one that the band heeds.
         self.beat(registry, now, secret);
         let link = self.chain.reveal_secret();
-        self.show(link, registry);
+        self.show(link, registry, now);
     }
 
-    fn show(&mut self, link: Link, registry: &mut Registry) {
+    fn show(&mut self, link: Link, registry: &mut Registry, now: WallTime) {
         self.latest = self.latest.reveal(link);
-        registry.hear(&self.key.id(), &self.latest.into());
-        registry.answered(&self.key.id());
+        registry.hear(&self.key.id(), &self.latest.into(), now);
+        registry.answered(&self.key.id(), now);
     }
 }

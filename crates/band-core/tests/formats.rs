@@ -48,7 +48,7 @@ fn a_session_in_format_0_can_still_be_read() {
     assert_eq!(session.every(), Interval::from_millis(30_000).unwrap());
 
     let mut registry = Registry::new([session.author()]);
-    registry.merge(session);
+    registry.merge(session, WallTime::from_millis(TIME));
     let sha256_of_opening = "289d66b111e2014786bca7851935d5ebf868436ab701efadb08dc32f1335423f";
     let anchor = "771a85829b2148c912880ee6edf2bcd62e6617b478524ef346b911ab1da83b45";
     let session_only = format!(
@@ -66,7 +66,7 @@ fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
     let sha256_of_up = "75a288c0d6898c5f7b054590845978a82a3ad79fcce3d43ff68a7501e5a91ee9";
     let announcement_only = format!("{AUTHOR}{TIME:016x}{sha256_of_up}{:0148}", 0);
     let mut registry = Registry::new([author]);
-    registry.merge(announcement);
+    registry.merge(announcement, WallTime::from_millis(TIME));
     assert_eq!(hex(&registry.digest().encode()), announcement_only);
 
     let key = Arc::new(WorkingKey::from_seed(&[7; 32]));
@@ -74,7 +74,10 @@ fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
     let now = WallTime::from_millis(TIME);
     let secret = |byte| Secret::from_random([byte; 32]);
     let mut heart = Heart::open(key, &mut registry, every, now, secret(9));
-    assert!(!registry.merge(session), "not the session that was kept");
+    assert!(
+        !registry.merge(session, WallTime::from_millis(TIME)),
+        "not the session that was kept"
+    );
 
     for _ in 0..3 {
         heart.beat(&mut registry, now, secret(0));

@@ -61,11 +61,16 @@ enum Command {
         home: HomeArg,
         payload: String,
     },
-    /// List what the local daemon knows of every member: its ID, then
-    /// `alive`, `silent`, `left` or `unknown`, then the time and payload of its
-    /// last announcement, or `-` if none has arrived. Hosts judge for
-    /// themselves who is alive, and can be wrong. The time is by the host's own
-    /// clock.
+    /// List what the local daemon knows of every member, one per line.
+    ///
+    /// First comes its ID, and then `alive`, `silent`, `stopped` or `unknown`.
+    /// Hosts judge for themselves who is alive, and can be wrong.
+    ///
+    /// Next is how long ago this daemon last had proof that the member was up,
+    /// such as `4m`, or `-` if it has had none since it started.
+    ///
+    /// Last are the time and payload of the member's last announcement, or `-`
+    /// if none has arrived. That time is by the member's own clock.
     Members(HomeArg),
 }
 

@@ -18,7 +18,7 @@
 
 use std::{
     fmt,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use time::OffsetDateTime;
@@ -30,6 +30,33 @@ pub struct WallTime(u64);
 impl WallTime {
     pub const fn from_millis(millis: u64) -> Self {
         Self(millis)
+    }
+
+    /// How long ago `earlier` was, or no time at all if the clock has since
+    /// gone back past it.
+    pub const fn since(self, earlier: Self) -> Age {
+        Age(Duration::from_millis(self.0.saturating_sub(earlier.0)))
+    }
+}
+
+/// How long ago something was, by one host's clock. It is wrong if that clock
+/// was set in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Age(Duration);
+
+/// Prints the largest whole unit alone, as in `45s`, `4m`, `3h` or `2d`.
+impl fmt::Display for Age {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MINUTE: u64 = 60;
+        const HOUR: u64 = 60 * MINUTE;
+        const DAY: u64 = 24 * HOUR;
+
+        match self.0.as_secs() {
+            seconds @ ..MINUTE => write!(f, "{seconds}s"),
+            seconds @ MINUTE..HOUR => write!(f, "{}m", seconds / MINUTE),
+            seconds @ HOUR..DAY => write!(f, "{}h", seconds / HOUR),
+            seconds => write!(f, "{}d", seconds / DAY),
+        }
     }
 }
 

@@ -20,6 +20,9 @@ use band_core::{
 };
 use libfuzzer_sys::fuzz_target;
 
+/// When something arrives makes no difference to what is checked here.
+const ANY_TIME: WallTime = WallTime::from_millis(1);
+
 static KEYS: LazyLock<[Arc<WorkingKey>; 3]> =
     LazyLock::new(|| std::array::from_fn(|n| Arc::new(WorkingKey::from_seed(&[n as u8; 32]))));
 
@@ -54,7 +57,7 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
                 digests.push(host.digest().encode());
             }
 
-            heart.leave(&mut host, now, secret(0));
+            heart.stop(&mut host, now, secret(0));
             digests.push(host.digest().encode());
         }
     }
@@ -87,7 +90,7 @@ fn pick<T>(from: &[T], which: u8) -> &T {
 
 fn hear(registry: &mut Registry, digest: &Digest) {
     for (id, heartbeat) in digest.heartbeats() {
-        registry.hear(id, heartbeat);
+        registry.hear(id, heartbeat, ANY_TIME);
     }
 }
 
@@ -107,7 +110,7 @@ fuzz_target!(|input: Input| {
     let Genuine { records, digests } = &*GENUINE;
     let mut registry = Registry::new(KEYS[..2].iter().map(|key| key.id()));
     for which in input.held.into_iter().flatten() {
-        registry.merge(pick(records, which).clone());
+        registry.merge(pick(records, which).clone(), ANY_TIME);
         let digest = Digest::decode(pick(digests, which)).expect("a genuine digest");
         hear(&mut registry, &digest);
     }
@@ -146,7 +149,7 @@ fuzz_target!(|input: Input| {
         after.announcement(&stranger).is_none() && after.heartbeat(&stranger).is_none(),
         "took a stranger's record"
     );
-    for record in after.iter().filter_map(|(_, record)| record) {
+    for record in after.iter().filter_map(|(_, member)| member.announcement) {
         assert!(
             records
                 .iter()

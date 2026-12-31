@@ -50,6 +50,17 @@ pub struct Registry {
     news: bool,
 }
 
+/// What a host knows of one member.
+#[derive(Clone, Copy, Debug)]
+pub struct MemberView<'a> {
+    pub announcement: Option<&'a Announcement>,
+    pub liveness: Liveness,
+    /// When this host last had proof that the member was up, by its own clock.
+    /// `None` if it has had none since its daemon started. What others pass on
+    /// can still tell it of such a member, which may have died long before.
+    pub last_heard: Option<WallTime>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Member {
     announcement: Option<Announcement>,
@@ -101,8 +112,16 @@ impl Member {
 
     fn liveness(&self) -> Liveness {
         match &self.session {
-            Some(session) if session.latest.is_farewell() => Liveness::Left,
+            Some(session) if session.latest.is_farewell() => Liveness::Stopped,
             _ => self.detector.verdict(),
+        }
+    }
+
+    fn view(&self) -> MemberView<'_> {
+        MemberView {
+            announcement: self.announcement.as_ref(),
+            liveness: self.liveness(),
+            last_heard: self.detector.last_heard(),
         }
     }
 
@@ -128,7 +147,10 @@ impl Registry {
 
     /// Keeps `record` if its author is a member and it is newer than the one
     /// held. Otherwise changes nothing and returns false.
-    pub fn merge(&mut self, record: impl Into<Record>) -> bool {
+    ///
+    /// Here and below, `now` is when this arrived. It is kept only to show how
+    /// long ago the author was last known to be up.
+    pub fn merge(&mut self, record: impl Into<Record>, now: WallTime) -> bool {
         let record = record.into();
 
         let Some(member) = self.members.get_mut(&record.author()) else {
@@ -158,7 +180,7 @@ impl Registry {
                 // A first session may be long over. One that replaces another
                 // shows that the host was up since.
                 if held.is_some() {
-                    member.detector.alive();
+                    member.detector.alive(now);
                 } else {
                     member.detector.hint();
                 }
@@ -173,7 +195,7 @@ impl Registry {
 
     /// Takes in what may be a sign of life of `id`, unless it is old, false or
     /// from a session that this host does not hold.
-    pub fn hear(&mut self, id: &HostId, claim: &ClaimedHeartbeat) {
+    pub fn hear(&mut self, id: &HostId, claim: &ClaimedHeartbeat, now: WallTime) {
         let Some(member) = self.members.get_mut(id) else {
             return;
         };
@@ -191,7 +213,7 @@ impl Registry {
         if !session.latest.is_start() {
             // It was cut off or frozen, and is back without a restart.
             self.news |= member.detector.verdict() == Liveness::Silent;
-            member.detector.alive();
+            member.detector.alive(now);
         }
 
         self.news |= heartbeat.is_farewell();
@@ -201,9 +223,9 @@ impl Registry {
     /// Notes that `id` has just answered this host, or been answered by it.
     /// Take in what it said first: a session that arrives from a host already
     /// known to be up is not news.
-    pub fn answered(&mut self, id: &HostId) {
+    pub fn answered(&mut self, id: &HostId, now: WallTime) {
         if let Some(member) = self.members.get_mut(id) {
-            member.detector.alive();
+            member.detector.alive(now);
         }
     }
 
@@ -222,7 +244,8 @@ impl Registry {
         for (id, member) in &mut self.members {
             let limit = member.quiet_limit(every);
 
-            if member.detector.tick(every.duration(), limit) && member.liveness() != Liveness::Left
+            if member.detector.tick(every.duration(), limit)
+                && member.liveness() != Liveness::Stopped
             {
                 quiet.push(*id);
             }
@@ -268,18 +291,14 @@ impl Registry {
         Some(self.members.get(id)?.session.as_ref()?.latest)
     }
 
-    /// What this host makes of `id`, which is unknown if it is not a member.
-    pub fn liveness(&self, id: &HostId) -> Liveness {
-        self.members
-            .get(id)
-            .map_or(Liveness::Unknown, Member::liveness)
+    /// Returns what this host knows of `id`, or `None` if it is not a member.
+    pub fn member(&self, id: &HostId) -> Option<MemberView<'_>> {
+        self.members.get(id).map(Member::view)
     }
 
-    /// Every member in order of ID, with its announcement if one has arrived.
-    pub fn iter(&self) -> impl Iterator<Item = (&HostId, Option<&Announcement>)> {
-        self.members
-            .iter()
-            .map(|(id, member)| (id, member.announcement.as_ref()))
+    /// Every member in order of ID.
+    pub fn iter(&self) -> impl Iterator<Item = (&HostId, MemberView<'_>)> {
+        self.members.iter().map(|(id, member)| (id, member.view()))
     }
 
     pub fn digest(&self) -> Digest {

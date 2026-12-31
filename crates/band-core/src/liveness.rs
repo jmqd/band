@@ -5,10 +5,12 @@
 
 use std::{fmt, time::Duration};
 
+use crate::clock::WallTime;
+
 /// How many intervals a host may be quiet for before it is worth dialing.
 pub const QUIET_LIMIT: u32 = 6;
 
-/// What this host makes of another. Hosts can differ on this.
+/// What this host makes of another member. Hosts can differ on this.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Liveness {
     /// Nothing shows that it has been up since this daemon started.
@@ -17,8 +19,8 @@ pub enum Liveness {
     Alive,
     /// It has gone quiet and does not answer.
     Silent,
-    /// It said that it was leaving.
-    Left,
+    /// It said that it was stopping. It is still a member.
+    Stopped,
 }
 
 impl fmt::Display for Liveness {
@@ -27,7 +29,7 @@ impl fmt::Display for Liveness {
             Self::Unknown => "unknown",
             Self::Alive => "alive",
             Self::Silent => "silent",
-            Self::Left => "left",
+            Self::Stopped => "stopped",
         })
     }
 }
@@ -37,7 +39,10 @@ impl fmt::Display for Liveness {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Detector {
     verdict: Liveness,
-    /// How long since the last sign of life.
+    /// When the last sign of life came. This is only for people to read: the
+    /// clock can jump, so no verdict rests on it.
+    last_heard: Option<WallTime>,
+    /// How long since the last sign of life, by ticks.
     quiet: Duration,
     /// Whether `tick` has said to dial it since the last sign of life or hint.
     dialed: bool,
@@ -48,9 +53,14 @@ impl Detector {
         self.verdict
     }
 
-    pub(crate) fn alive(&mut self) {
+    pub(crate) fn last_heard(&self) -> Option<WallTime> {
+        self.last_heard
+    }
+
+    pub(crate) fn alive(&mut self, now: WallTime) {
         *self = Self {
             verdict: Liveness::Alive,
+            last_heard: Some(now),
             quiet: Duration::ZERO,
             dialed: false,
         };
@@ -105,12 +115,15 @@ mod proofs {
         let every = any_seconds();
         let mut detector = Detector::default();
         let (mut quiet, mut dialed, mut silent) = (Duration::ZERO, false, false);
+        let mut heard = None;
 
         for _ in 0..EVENTS {
             match kani::any_where(|event: &u8| *event < 4) {
                 0 => {
-                    detector.alive();
+                    let now = WallTime::from_millis(kani::any());
+                    detector.alive(now);
                     (quiet, dialed, silent) = (Duration::ZERO, false, false);
+                    heard = Some(now);
                 }
                 1 => {
                     let limit = any_seconds();
@@ -133,6 +146,7 @@ mod proofs {
             }
 
             assert_eq!(detector.verdict() == Liveness::Silent, silent);
+            assert_eq!(detector.last_heard(), heard);
         }
     }
 }

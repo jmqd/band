@@ -24,12 +24,32 @@ fn next(registry: &mut Registry, now: u64) -> Timestamp {
     let payload = Payload::new("tick").expect("it is short");
     let next = registry.next_announcement(&KEY, WallTime::from_millis(now), payload);
     let time = next.time();
-    registry.merge(next);
+    registry.merge(next, WallTime::from_millis(now));
     time
 }
 
 fn at(now: u64) -> Timestamp {
     next(&mut Registry::new([KEY.id()]), now)
+}
+
+#[test]
+fn an_age_prints_its_largest_whole_unit() {
+    let then = WallTime::from_millis(5);
+
+    for (millis, printed) in [
+        (0, "0s"),
+        (59_999, "59s"),
+        (60_000, "1m"),
+        (3_599_999, "59m"),
+        (3_600_000, "1h"),
+        (86_399_999, "23h"),
+        (86_400_000, "1d"),
+        (100 * 86_400_000, "100d"),
+    ] {
+        let now = WallTime::from_millis(5 + millis);
+        assert_eq!(now.since(then).to_string(), printed);
+        assert_eq!(then.since(now).to_string(), "0s", "the clock went back");
+    }
 }
 
 proptest! {

@@ -52,10 +52,10 @@ fn news_does_not_wait_for_the_regular_sync() {
         host.payload_of(first) == "hear, hear"
     });
 
-    // A host that leaves says so, and one that returns does too.
+    // A host that stops says so, and one that returns does too.
     running[0].take().unwrap().stops();
     eventually_all_but_one("the farewell spreads", others, |host| {
-        host.liveness_of(first) == "left"
+        host.liveness_of(first) == "stopped"
     });
     others[0].announce("missed it");
     eventually_all_but_one("the other payload spreads", others, |host| {
@@ -94,6 +94,34 @@ fn a_host_that_dies_is_found_out_and_welcomed_back() {
     for observer in &hosts {
         observer.eventually_sees(&hosts[2], "alive");
     }
+}
+
+/// What the others pass on about a dead host is no proof that it was up while
+/// this daemon ran.
+#[test]
+fn a_host_that_died_before_the_observer_started_shows_as_never_heard() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 3] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let [observer, witness, dead] = &hosts;
+    let [first_run, _witness, dying] = hosts.each_ref().map(|host| host.run(&members));
+
+    dead.announce("last words");
+    witness.eventually_knows(dead, "last words");
+    observer.eventually_sees(dead, "alive");
+    drop(dying);
+    observer.eventually_sees(dead, "silent");
+    // That took six intervals of a second.
+    let heard = observer.heard_of(dead);
+    assert!(!["-", "0s", "1s", "2s"].contains(&&*heard), "{heard}");
+
+    drop(first_run);
+    let _second_run = observer.run(&members);
+    observer.eventually_knows(dead, "last words");
+    observer.eventually_sees(dead, "silent");
+    assert_eq!(observer.heard_of(dead), "-");
+    observer.eventually_sees(witness, "alive");
+    assert_ne!(observer.heard_of(witness), "-");
 }
 
 /// Its clock puts each session above the last. If it did not, the greater hash
@@ -166,6 +194,11 @@ impl StandIn {
     fn syncs(&self) -> usize {
         self.syncs.load(Ordering::Relaxed)
     }
+
+    fn verdict_on(&self, caller: &HostId) -> Liveness {
+        let registry = lock(&self.registry);
+        registry.member(caller).expect("its one member").liveness
+    }
 }
 
 async fn serve(
@@ -236,7 +269,7 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
 
     let id: HostId = teller.id().parse().unwrap();
     eventually("the news arrives", || {
-        (lock(&peer.registry).liveness(&id) == Liveness::Alive).then_some(())
+        (peer.verdict_on(&id) == Liveness::Alive).then_some(())
     });
     thread::sleep(Duration::from_secs(5));
     assert!(peer.syncs() <= 3, "{} syncs", peer.syncs());
@@ -268,28 +301,28 @@ async fn an_idle_host_syncs_with_one_other_at_a_time() {
 
 /// It cannot know that it is no longer cut off.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_host_that_finds_everyone_silent_still_says_that_it_leaves() {
+async fn a_host_that_finds_everyone_silent_still_says_that_it_stops() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
-    let [leaving, other] = &hosts;
-    let id: HostId = leaving.id().parse().unwrap();
+    let [stopping, other] = &hosts;
+    let id: HostId = stopping.id().parse().unwrap();
     let healed = Arc::new(AtomicBool::new(false));
     let serves = healed.clone();
-    let peer = StandIn::start(other, leaving, move |_, _| serves.load(Ordering::Relaxed)).await;
+    let peer = StandIn::start(other, stopping, move |_, _| serves.load(Ordering::Relaxed)).await;
 
     for heals in [false, true] {
         healed.store(false, Ordering::Relaxed);
         let log = dir.path().join("log");
-        let mut daemon = leaving.daemon(&members);
+        let mut daemon = stopping.daemon(&members);
         let running = Running::start(daemon.stderr(File::create(&log).unwrap()));
-        leaving.eventually_sees(other, "silent");
+        stopping.eventually_sees(other, "silent");
         healed.store(heals, Ordering::Relaxed);
         running.stops();
 
-        let has_left = lock(&peer.registry).liveness(&id) == Liveness::Left;
+        let was_told = peer.verdict_on(&id) == Liveness::Stopped;
         let log = fs::read_to_string(&log).unwrap();
-        assert_eq!(has_left, heals, "{log}");
+        assert_eq!(was_told, heals, "{log}");
         assert_eq!(log.contains("could not tell"), !heals, "{log}");
     }
 }

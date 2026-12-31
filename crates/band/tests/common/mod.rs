@@ -194,19 +194,19 @@ impl Host {
         stdout(&output).trim().to_owned()
     }
 
-    /// What this host's daemon knows of `about`: whether it is up, and then
-    /// `<time> <payload>` or `-`.
-    fn view_of(&self, about: &Host) -> [String; 2] {
+    /// What this host's daemon knows of `about`: whether it is up, how long ago
+    /// it was heard or `-`, and then `<time> <payload>` or `-`.
+    fn view_of(&self, about: &Host) -> [String; 3] {
         let output = self.ask("members", &[]);
         assert!(output.status.success(), "{output:?}");
         let output = stdout(&output);
-        let mut fields = line_about(&output, about).splitn(3, ' ').skip(1);
+        let mut fields = line_about(&output, about).splitn(4, ' ').skip(1);
 
-        [(); 2].map(|()| fields.next().expect("three fields").to_owned())
+        [(); 3].map(|()| fields.next().expect("four fields").to_owned())
     }
 
     pub fn record_of(&self, about: &Host) -> String {
-        let [_, record] = self.view_of(about);
+        let [.., record] = self.view_of(about);
         record
     }
 
@@ -220,8 +220,14 @@ impl Host {
     }
 
     pub fn liveness_of(&self, about: &Host) -> String {
-        let [liveness, _] = self.view_of(about);
+        let [liveness, ..] = self.view_of(about);
         liveness
+    }
+
+    /// How long ago this host last heard from `about`, or `-`.
+    pub fn heard_of(&self, about: &Host) -> String {
+        let [_, heard, _] = self.view_of(about);
+        heard
     }
 
     pub fn eventually_sees(&self, about: &Host, expected: &str) {

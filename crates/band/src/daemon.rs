@@ -8,14 +8,14 @@ use std::{
         mpsc::{SyncSender, sync_channel},
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use band::sync::{self, exchange, lock};
+use band::sync::{self, exchange, lock, now};
 use band_core::{
     chain::Secret,
-    clock::{Timestamp, WallTime},
+    clock::Timestamp,
     heart::Heart,
     identity::{HostId, WorkingKey},
     interval::Interval,
@@ -62,7 +62,7 @@ const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a host that stops may take to say so, and then to hang up. Docker
 /// kills a container that takes 10 seconds.
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(7);
+const FAREWELL_TIMEOUT: Duration = Duration::from_secs(7);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How many quiet hosts to dial at the same moment. If many go quiet at once,
@@ -118,7 +118,7 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
             "the record saved here belongs to another host, {}",
             announcement.author()
         );
-        registry.merge(announcement);
+        registry.merge(announcement, now());
     }
 
     let mut terminate = signal(SignalKind::terminate())?;
@@ -160,7 +160,7 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
     tasks.shutdown().await;
 
     if result.is_ok() {
-        daemon.leave().await;
+        daemon.say_farewell().await;
     }
 
     drop(timeout(CLOSE_TIMEOUT, daemon.endpoint.close()).await);
@@ -227,7 +227,7 @@ impl Daemon {
         // before a crash lost it, this host might use the time again.
         home.save(&announcement)?;
         ensure!(
-            lock(&self.registry).merge(announcement),
+            lock(&self.registry).merge(announcement, now()),
             "the band had a later announcement of this host than its own disk; announce again"
         );
 
@@ -309,10 +309,13 @@ impl Daemon {
     /// together, so those that did share a line.
     fn log_changes(&self, seen: &mut BTreeMap<HostId, Liveness>) {
         let mut changed: BTreeMap<Liveness, Vec<HostId>> = BTreeMap::new();
+        let verdicts: Vec<_> = lock(&self.registry)
+            .iter()
+            .filter(|(id, _)| **id != self.id())
+            .map(|(id, member)| (*id, member.liveness))
+            .collect();
 
-        for id in self.peers().map(|peer| peer.id) {
-            let now = lock(&self.registry).liveness(&id);
-
+        for (id, now) in verdicts {
             if seen.insert(id, now).unwrap_or_default() != now {
                 changed.entry(now).or_default().push(id);
             }
@@ -346,12 +349,12 @@ impl Daemon {
     /// the verdicts in `preferred`, and in that order. Each returns whether it
     /// succeeded.
     fn sync_with_some(self: &Arc<Self>, preferred: &[Liveness]) -> JoinSet<bool> {
-        let mut peers: Vec<_> = self
-            .peers()
-            .filter_map(|peer| {
-                let liveness = lock(&self.registry).liveness(&peer.id);
-                let rank = preferred.iter().position(|one| *one == liveness)?;
-                Some((rank, *peer))
+        let mut peers: Vec<_> = lock(&self.registry)
+            .iter()
+            .filter(|(id, _)| **id != self.id())
+            .filter_map(|(id, member)| {
+                let rank = preferred.iter().position(|one| *one == member.liveness)?;
+                Some((rank, *self.members.get(id)?))
             })
             .collect();
         peers.shuffle(&mut rand::rng());
@@ -367,9 +370,9 @@ impl Daemon {
             .collect()
     }
 
-    /// Tells the band that this host is going, so that nobody waits for it.
-    async fn leave(self: &Arc<Self>) {
-        lock(&self.heart).leave(&mut lock(&self.registry), now(), secret());
+    /// Tells the band that this host is stopping, so that nobody waits for it.
+    async fn say_farewell(self: &Arc<Self>) {
+        lock(&self.heart).stop(&mut lock(&self.registry), now(), secret());
         // A host that finds all others silent may itself be the one that was
         // cut off, and be back by now.
         let preferred = [Liveness::Alive, Liveness::Unknown, Liveness::Silent];
@@ -380,10 +383,10 @@ impl Daemon {
                 told |= synced.unwrap_or(false);
             }
         };
-        drop(timeout(LEAVE_TIMEOUT, finish).await);
+        drop(timeout(FAREWELL_TIMEOUT, finish).await);
 
         if !told {
-            log(format_args!("leaving, but could not tell any other host"));
+            log(format_args!("stopping, but could not tell any other host"));
         }
     }
 
@@ -443,7 +446,7 @@ impl Daemon {
         })
         .await?;
         let took = start.elapsed();
-        lock(&self.registry).answered(&member.id);
+        lock(&self.registry).answered(&member.id, now());
         connection.close(0u32.into(), b"done");
         Ok(took)
     }
@@ -601,20 +604,23 @@ impl Daemon {
     /// another's line.
     fn list_members(&self) -> String {
         let registry = lock(&self.registry);
+        let now = now();
+        let or_dash = |text: Option<String>| text.unwrap_or_else(|| "-".to_owned());
 
         registry
             .iter()
-            .map(|(id, announcement)| {
-                let liveness = registry.liveness(id);
+            .map(|(id, member)| {
+                let liveness = member.liveness;
+                let heard = member.last_heard.map(|heard| now.since(heard).to_string());
+                let announced = member.announcement.map(|announcement| {
+                    format!("{} {}", announcement.time(), announcement.payload())
+                });
 
-                match announcement {
-                    Some(announcement) => format!(
-                        "{id} {liveness} {} {}\n",
-                        announcement.time(),
-                        announcement.payload()
-                    ),
-                    None => format!("{id} {liveness} -\n"),
-                }
+                format!(
+                    "{id} {liveness} {} {}\n",
+                    or_dash(heard),
+                    or_dash(announced)
+                )
             })
             .collect()
     }
@@ -654,10 +660,6 @@ impl Daemon {
         ensure!(answered == members, "{tally}");
         Ok(tally)
     }
-}
-
-fn now() -> WallTime {
-    SystemTime::now().into()
 }
 
 fn secret() -> Secret {

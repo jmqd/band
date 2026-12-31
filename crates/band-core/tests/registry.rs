@@ -20,6 +20,9 @@ use proptest::{collection::vec, prelude::*};
 const HOSTS: usize = 4;
 const TIMES: u64 = 4;
 
+/// When a record arrives makes no difference to any of these laws.
+const ANY_TIME: WallTime = WallTime::from_millis(1);
+
 static KEYS: LazyLock<[WorkingKey; HOSTS]> =
     LazyLock::new(|| std::array::from_fn(|n| WorkingKey::from_seed(&[n as u8; 32])));
 
@@ -47,7 +50,7 @@ fn holding<'a>(records: impl IntoIterator<Item = &'a Announcement>) -> Registry 
     let mut registry = empty();
 
     for record in records {
-        registry.merge(record.clone());
+        registry.merge(record.clone(), ANY_TIME);
     }
 
     registry
@@ -60,7 +63,7 @@ fn records() -> impl Strategy<Value = Vec<Announcement>> {
 /// One direction of a sync: `to` learns what `from` has and it lacks.
 fn send(from: &Registry, to: &mut Registry) {
     for record in from.missing_from(&to.digest()) {
-        to.merge(record);
+        to.merge(record, ANY_TIME);
     }
 }
 
@@ -80,7 +83,7 @@ fn greatest<'a>(records: impl IntoIterator<Item = &'a Announcement>) -> BTreeMap
 fn versions(registry: &Registry) -> BTreeMap<HostId, Version> {
     registry
         .iter()
-        .filter_map(|(id, record)| Some((*id, record?.version())))
+        .filter_map(|(id, member)| Some((*id, member.announcement?.version())))
         .collect()
 }
 
@@ -104,10 +107,10 @@ proptest! {
         let to_right = left.missing_from(&right.digest());
         let to_left = right.missing_from(&left.digest());
         for record in to_right {
-            prop_assert!(right.merge(record), "sent for nothing");
+            prop_assert!(right.merge(record, ANY_TIME), "sent for nothing");
         }
         for record in to_left {
-            prop_assert!(left.merge(record), "sent for nothing");
+            prop_assert!(left.merge(record, ANY_TIME), "sent for nothing");
         }
 
         let both = greatest(a.iter().chain(&b));
@@ -131,7 +134,7 @@ proptest! {
             band.check()?;
         }
         let held = band.hosts.each_ref().map(|host| host.registry.clone());
-        let newest = greatest(held.iter().flat_map(Registry::iter).filter_map(|(.., record)| record));
+        let newest = greatest(held.iter().flat_map(Registry::iter).filter_map(|(_, member)| member.announcement));
         band.settle();
         for host in &band.hosts {
             prop_assert_eq!(versions(&host.registry), newest.clone());
@@ -147,7 +150,7 @@ proptest! {
 fn a_record_from_outside_the_band_changes_nothing() {
     let mut registry = empty();
     let stranger = WorkingKey::from_seed(&[99; 32]);
-    registry.merge(sign(&stranger, 1, "let me in"));
+    registry.merge(sign(&stranger, 1, "let me in"), ANY_TIME);
     assert_eq!(
         registry
             .announcement(&stranger.id())
@@ -226,7 +229,7 @@ impl Band {
                 let now = WallTime::from_millis(now);
                 let record = host.registry.next_announcement(key, now, payload);
                 host.disk = Some(record.clone());
-                host.registry.merge(record.clone());
+                host.registry.merge(record.clone(), ANY_TIME);
                 self.announced.push(record);
             }
             Step::Send { from, to, arrives } => {
@@ -235,7 +238,7 @@ impl Band {
 
                 for (record, arrives) in sent.into_iter().zip(arrives) {
                     if arrives {
-                        self.hosts[to].registry.merge(record);
+                        self.hosts[to].registry.merge(record, ANY_TIME);
                     }
                 }
             }
@@ -243,7 +246,7 @@ impl Band {
                 if !self.announced.is_empty() {
                     self.hosts[to]
                         .registry
-                        .merge(which.get(&self.announced).clone());
+                        .merge(which.get(&self.announced).clone(), ANY_TIME);
                 }
             }
             Step::Crash { host } => self.hosts[host].registry = holding(&self.hosts[host].disk),
@@ -260,8 +263,10 @@ impl Band {
     /// No host holds anything that its author did not announce.
     fn check(&self) -> Result<(), TestCaseError> {
         for host in &self.hosts {
-            for (id, record) in host.registry.iter() {
-                let Some(record) = record else { continue };
+            for (id, member) in host.registry.iter() {
+                let Some(record) = member.announcement else {
+                    continue;
+                };
                 prop_assert_eq!(record.author(), *id);
                 prop_assert!(
                     self.announced

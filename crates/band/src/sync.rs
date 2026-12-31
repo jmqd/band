@@ -9,10 +9,15 @@
 //! format needs a new version, so that hosts which cannot read it are never
 //! sent it.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result, ensure};
-use band_core::{digest::Digest, identity::HostId, record::Record, registry::Registry};
+use band_core::{
+    clock::WallTime, digest::Digest, identity::HostId, record::Record, registry::Registry,
+};
 use rand::seq::SliceRandom;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -69,11 +74,11 @@ pub async fn exchange(
             }
 
             let record = Record::decode(frame)?;
-            lock(registry).merge(record);
+            lock(registry).merge(record, now());
         }
     };
     try_join!(give, take)?;
-    lock(registry).answered(peer);
+    lock(registry).answered(peer, now());
     Ok(())
 }
 
@@ -82,8 +87,13 @@ pub async fn exchange(
 /// member.
 fn hear(registry: &Mutex<Registry>, digest: &Digest) {
     for (id, heartbeat) in digest.heartbeats() {
-        lock(registry).hear(id, heartbeat);
+        lock(registry).hear(id, heartbeat, now());
     }
+}
+
+/// Reads this host's clock.
+pub fn now() -> WallTime {
+    SystemTime::now().into()
 }
 
 /// Locks what a panicking thread may have held. Nothing kept behind a lock

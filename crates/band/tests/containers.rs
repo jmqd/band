@@ -134,8 +134,15 @@ impl Host {
         let text = String::from_utf8(output.stdout).expect("output is text");
         let mut lines = text.lines().filter_map(|line| line.split_once(' '));
         let (_, view) = lines.find(|(id, _)| *id == about.id)?;
-        let (liveness, record) = view.split_once(' ').expect("two fields follow the ID");
-        Some((liveness.to_owned(), record.to_owned()))
+        let mut fields = view.splitn(3, ' ');
+        let mut field = || {
+            fields
+                .next()
+                .expect("three fields follow the ID")
+                .to_owned()
+        };
+        let (liveness, _heard, record) = (field(), field(), field());
+        Some((liveness, record))
     }
 
     fn record_of(&self, about: &Host) -> Option<String> {
@@ -339,7 +346,7 @@ fn each_side_of_a_split_sees_the_other_go_silent_and_return() {
 
 #[test]
 #[ignore = "needs Docker: run scripts/check.sh e2e"]
-fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_has_left() {
+fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_says_so() {
     let band = Band::start(4);
 
     let [first, second, killed, stopped] = band.hosts.as_slice() else {
@@ -355,9 +362,9 @@ fn a_host_that_is_killed_goes_silent_and_one_that_is_stopped_has_left() {
     must(&["stop", &stopped.container]);
 
     for host in [first, second] {
-        host.eventually_sees(stopped, "left");
+        host.eventually_sees(stopped, "stopped");
         host.eventually_sees(killed, "silent");
-        assert_eq!(host.view_of(stopped).expect("it is up").0, "left");
+        assert_eq!(host.view_of(stopped).expect("it is up").0, "stopped");
     }
 
     killed.boot();
