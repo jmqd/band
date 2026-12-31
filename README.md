@@ -8,11 +8,11 @@ themselves who runs what, without a control plane.
 **This is an early alpha.** Commands, formats and the Rust API will change, and
 nobody has audited the security.
 
-| Works today | Planned |
-| --- | --- |
-| Calling every member of a band to see who answers | Admitting members with a root key |
-| Announcing something about a host to the others | Locks, semaphores and leases |
-| Seeing which members are up | Starting and stopping services as claims change |
+| Works today                                       | Planned                                         |
+| ------------------------------------------------- | ----------------------------------------------- |
+| Calling every member of a band to see who answers | Admitting members with a root key               |
+| Announcing something about a host to the others   | Locks, semaphores and leases                    |
+| Seeing which members are up                       | Starting and stopping services as claims change |
 
 [The design](https://github.com/jmqd/band/blob/main/DESIGN.html) covers the
 guarantees and what is still open.
