@@ -102,7 +102,9 @@ async fn run(command: Command) -> Result<()> {
             sync_every,
         } => {
             let members = Members::load(&members)?;
-            daemon::run(Home::new(home.home), members, sync_every).await?;
+            let result = daemon::run(Home::new(home.home), members, sync_every).await;
+            daemon::flush_log();
+            result?;
         }
         Command::Rollcall(home) => {
             writeln!(out, "{}", ask(home, "rollcall", b"").await?)?;

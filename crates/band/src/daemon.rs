@@ -65,6 +65,11 @@ const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(7);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the daemon waits at the end for its log to be written, so that the
+/// lines that say why it stopped are not lost. With the two above, this must
+/// stay under Docker's limit.
+const LOG_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// How far ahead of its clock a host's announcements may be dated before it
 /// says so. In a burst, each is dated a millisecond after the last.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
@@ -715,18 +720,38 @@ fn printable(text: fmt::Arguments<'_>) -> String {
     text.to_string().replace(char::is_control, " ")
 }
 
-/// Writes a line to standard error, from a thread of its own. A log that is
-/// closed or full then costs lines, and not the daemon.
-fn log(line: fmt::Arguments<'_>) {
-    static LINES: LazyLock<SyncSender<String>> = LazyLock::new(|| {
-        let (send, lines) = sync_channel(256);
-        thread::spawn(move || {
-            for line in lines {
-                drop(writeln!(std::io::stderr(), "band: {line}"));
-            }
-        });
+enum LogEntry {
+    Line(String),
+    /// Is answered once every line before it is written.
+    Flush(SyncSender<()>),
+}
 
-        send
+/// Leads to a thread that writes the log. A log that is closed or full then
+/// costs lines, and not the daemon.
+static LOG: LazyLock<SyncSender<LogEntry>> = LazyLock::new(|| {
+    let (send, entries) = sync_channel(256);
+    thread::spawn(move || {
+        for entry in entries {
+            match entry {
+                LogEntry::Line(line) => drop(writeln!(std::io::stderr(), "band: {line}")),
+                LogEntry::Flush(done) => drop(done.try_send(())),
+            }
+        }
     });
-    drop(LINES.try_send(printable(line)));
+
+    send
+});
+
+/// Writes a line to standard error, sooner or later.
+fn log(line: fmt::Arguments<'_>) {
+    drop(LOG.try_send(LogEntry::Line(printable(line))));
+}
+
+/// Waits until the log is written, or does not get written in time.
+pub fn flush_log() {
+    let (done, flushed) = sync_channel(1);
+
+    if LOG.try_send(LogEntry::Flush(done)).is_ok() {
+        let _in_time = flushed.recv_timeout(LOG_TIMEOUT);
+    }
 }
