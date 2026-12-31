@@ -284,7 +284,7 @@
 <section id="sequencing">
 <h2>Implementation Sequencing</h2>
 
-<p>Each step is useful by itself, and the next one builds on it. The decree and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean.</p>
+<p>Each step is useful by itself, and the next one builds on it. The decree and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean. Each step also has to survive a lab: Nix describes bands as regions of hosts with links between them, and real daemons run on that network while a test cuts links and freezes, stops or kills hosts.</p>
 
 <ol>
   <li><strong>Roll call:</strong> a host dials every member by key, and every listed member answers. Strangers get no answer. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
