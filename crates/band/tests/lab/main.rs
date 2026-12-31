@@ -375,9 +375,11 @@ fn survives_random_harm(band: &str, seed: u64, steps: u64) {
 
     for (author, record) in machines.iter().zip(&confirmed) {
         for host in &machines {
-            eventually("every host holds the last record confirmed", || {
-                (host.record_of(author) == *record).then_some(())
-            });
+            let (here, there) = (&host.name, &author.name);
+            eventually(
+                &format!("in {band}, {here} has {record:?} of {there}"),
+                || (host.record_of(author) == *record).then_some(()),
+            );
             host.eventually_sees(author, "alive");
         }
     }
