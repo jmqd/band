@@ -1,7 +1,8 @@
 //! What a host tells another it holds, so that the other can work out what it
 //! lacks.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use alloc::collections::{BTreeMap, BTreeSet, btree_map};
+use alloc::vec::Vec;
 
 use thiserror::Error;
 

@@ -10,6 +10,7 @@
 //! that it is stopping.
 
 use crate::{hash::Sha256, wire};
+use alloc::vec::Vec;
 
 /// How many links follow an anchor, which is enough for 5.7 days at one beat
 /// every 30 seconds.
@@ -98,7 +99,7 @@ impl Link {
         }
 
         let distance = usize::from(claim.place - self.place);
-        let reached = std::iter::successors(Some(claim), |link| link.previous()).nth(distance);
+        let reached = core::iter::successors(Some(claim), |link| link.previous()).nth(distance);
         (reached == Some(self)).then_some(claim)
     }
 }

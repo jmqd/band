@@ -5,6 +5,7 @@
 
 #![expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "someone has to touch the world, and this is where"
 )]
 
@@ -18,7 +19,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -64,8 +65,14 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> WallTime {
-        SystemTime::now().into()
+        wall_time(SystemTime::now())
     }
+}
+
+/// A clock set before 1970 reads 1970.
+fn wall_time(time: SystemTime) -> WallTime {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    WallTime::from_millis(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[derive(Clone, Copy)]
@@ -198,5 +205,18 @@ impl Machine {
         let result = daemon.run(stop).await;
         closer.close().await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_set_before_1970_reads_1970() {
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(wall_time(before), WallTime::from_millis(0));
+        let after = UNIX_EPOCH + Duration::from_millis(1500);
+        assert_eq!(wall_time(after), WallTime::from_millis(1500));
     }
 }

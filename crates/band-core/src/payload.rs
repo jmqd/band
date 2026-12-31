@@ -7,7 +7,7 @@
 //! one line, and nobody can use one to forge a line of output. To get at the
 //! bytes themselves takes [`Payload::as_bytes`].
 
-use std::fmt;
+use core::fmt;
 
 use bytes::Bytes;
 use thiserror::Error;

@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Arc, LazyLock},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use band_core::{
@@ -129,14 +129,6 @@ fn a_timestamp_prints_as_a_date_while_there_is_one() {
     ] {
         assert_eq!(at(millis).to_string(), printed);
     }
-}
-
-#[test]
-fn a_clock_set_before_1970_reads_1970() {
-    let before = UNIX_EPOCH - Duration::from_secs(1);
-    assert_eq!(WallTime::from(before), WallTime::from_millis(0));
-    let after = UNIX_EPOCH + Duration::from_millis(1500);
-    assert_eq!(WallTime::from(after), WallTime::from_millis(1500));
 }
 
 #[test]

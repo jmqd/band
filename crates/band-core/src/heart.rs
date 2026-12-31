@@ -5,7 +5,7 @@
 //! takes the time and a new secret, because the core reads no clock and makes
 //! nothing random.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use crate::{
     chain::{Chain, Link, Secret},

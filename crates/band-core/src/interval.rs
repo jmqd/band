@@ -1,6 +1,6 @@
 //! How often a host syncs and shows that it is up.
 
-use std::{str::FromStr, time::Duration};
+use core::{str::FromStr, time::Duration};
 
 use thiserror::Error;
 

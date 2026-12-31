@@ -12,7 +12,7 @@
 //! and one of `Kind`. The compiler then points at each place that must handle
 //! it.
 
-use std::fmt;
+use core::fmt;
 
 use bytes::Bytes;
 use thiserror::Error;

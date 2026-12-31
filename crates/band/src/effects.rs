@@ -4,7 +4,8 @@
 //! connection or starts a task by itself. Whatever needs to is given an object
 //! for it when it is built, and keeps it. All of them are made in one place,
 //! before anything runs: [`machine`](crate::machine) has the real ones, and it
-//! alone may reach for the world. The build rejects it anywhere else.
+//! alone may reach for the world. Anywhere else, the build rejects each way to do
+//! so that `clippy.toml` lists.
 //!
 //! A test can therefore put a simulated world in their place, with a network
 //! that breaks on command, a disk that loses power, and a clock that is wrong
@@ -14,8 +15,9 @@
 //! for its connections. Nothing that Band decides depends on either.
 //!
 //! Each effect is a small trait of its own, so that what needs only a clock
-//! gets only a clock. `band_core` goes further: it has no effects at all, and
-//! takes the time and its secrets as plain values.
+//! gets only a clock. `band_core` goes further: it has no effects at all, nor a
+//! standard library to get them from, and takes the time and its secrets as
+//! plain values.
 
 use std::{fmt, future::Future, io, time::Duration};
 

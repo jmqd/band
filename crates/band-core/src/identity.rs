@@ -3,7 +3,8 @@
 //! Until there is an identity key, a host's ID is the hash of its public
 //! working key. Whoever holds that key can therefore check the ID by itself.
 
-use std::{fmt, str::FromStr};
+use alloc::vec::Vec;
+use core::{fmt, str::FromStr};
 
 use aws_lc_rs::signature::{
     KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,

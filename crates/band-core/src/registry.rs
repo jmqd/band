@@ -32,10 +32,9 @@
 //! members, that signatures hold and that nobody can invert a hash. The model
 //! takes those for granted.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{vec, vec::Vec};
+use core::time::Duration;
 
 use crate::{
     clock::WallTime,
@@ -290,7 +289,7 @@ impl Registry {
     /// others should hear of at once: a new announcement, or that they come or
     /// go.
     pub fn take_news(&mut self) -> BTreeSet<HostId> {
-        std::mem::take(&mut self.news)
+        core::mem::take(&mut self.news)
     }
 
     pub fn is_member(&self, id: &HostId) -> bool {

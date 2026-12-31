@@ -14,6 +14,7 @@
 //! The format fixes the length of every field but the content, so the total
 //! length fixes that too, and a record has exactly one encoding.
 
+use alloc::vec::Vec;
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -54,7 +55,7 @@ impl Kind {
     }
 
     fn all() -> impl Iterator<Item = Self> {
-        std::iter::successors(Some(Self::FIRST), |kind| kind.next())
+        core::iter::successors(Some(Self::FIRST), |kind| kind.next())
     }
 
     /// How every record of this kind is signed.

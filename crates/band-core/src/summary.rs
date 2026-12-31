@@ -7,6 +7,7 @@
 //! each sends the links that the other lacks, and no ID or version with them:
 //! [`SameRecords`]. If not, they compare their [`Digest`]s.
 
+use alloc::vec::Vec;
 use thiserror::Error;
 
 use crate::{

@@ -3,7 +3,7 @@
 //! What it concludes is a guess. It says when to try something, never whether
 //! that is safe.
 
-use std::{fmt, time::Duration};
+use core::{fmt, time::Duration};
 
 use crate::clock::WallTime;
 

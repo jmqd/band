@@ -16,10 +16,7 @@
 //! Timestamps of different hosts compare too, but that says little, because
 //! their clocks differ.
 
-use std::{
-    fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use core::{fmt, time::Duration};
 
 use time::OffsetDateTime;
 
@@ -67,14 +64,6 @@ impl fmt::Display for Span {
             seconds @ HOUR..DAY => write!(f, "{}h", seconds / HOUR),
             seconds => write!(f, "{}d", seconds / DAY),
         }
-    }
-}
-
-/// A clock set before 1970 reads 1970.
-impl From<SystemTime> for WallTime {
-    fn from(time: SystemTime) -> Self {
-        let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-        Self(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
     }
 }
 

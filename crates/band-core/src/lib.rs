@@ -1,6 +1,7 @@
 //! Protocol core for band.
 //!
-//! Nothing in this crate does I/O: no sockets, no clocks, no threads. The
+//! Nothing in this crate does I/O: no sockets, no clocks, no threads. It is
+//! built without the standard library, so the compiler has none to offer. The
 //! daemon calls it and carries out what it returns, so tests can run a whole
 //! band in one thread and choose every order of events.
 //!
@@ -27,12 +28,14 @@
 //! its promise from the moment it exists, so nothing checks it again. What
 //! another host only claims has a type that says so, until it is proven.
 
+#![no_std]
 #![deny(
-    clippy::disallowed_macros,
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "the core takes the time and its secrets as values: see clippy.toml"
+    reason = "nor may a library bring any of that in: see clippy.toml"
 )]
+
+extern crate alloc;
 
 pub mod announcer;
 pub mod chain;

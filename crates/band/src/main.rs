@@ -16,10 +16,7 @@ use band::{
 };
 use band_core::interval::Interval;
 use clap::{Args, Parser, Subcommand};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 
 /// Self-organizing hosts over a gossip mesh.
 #[derive(Parser)]
@@ -89,6 +86,7 @@ enum Command {
 
 #[expect(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "this is where the parts of the world are built and passed in"
 )]
 fn main() -> Result<()> {
@@ -164,7 +162,7 @@ async fn ask(
 
 /// Writes each line of an answer to `out` except the last, and returns what the
 /// last one says after `done`.
-async fn answer(socket: &mut UnixStream, out: &mut impl Write) -> Result<String> {
+async fn answer(socket: &mut (impl AsyncRead + Unpin), out: &mut impl Write) -> Result<String> {
     let mut lines = BufReader::new(socket).lines();
 
     while let Some(line) = lines.next_line().await? {

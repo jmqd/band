@@ -1,6 +1,6 @@
 //! This host's announcements, each dated after the last.
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use crate::{
     clock::{Timestamp, WallTime},
