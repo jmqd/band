@@ -11,18 +11,17 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
-    clock::Timestamp,
+    clock::{Timestamp, WallTime},
     heart::Heart,
     identity::{HostId, WorkingKey},
     interval::Interval,
     liveness::Liveness,
     payload::Payload,
     ping::{PING, PONG},
-    record::Announcement,
     registry::{Merged, Registry},
 };
 use rand::{RngExt, seq::SliceRandom};
@@ -30,13 +29,17 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Semaphore,
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 
 use crate::{
+    effects::{
+        Call, Caller, Directory, Effects, Entropy, Log, Network, Platform, Protocol, Tasks, Timer,
+    },
+    home::LockedHome,
+    local,
     members::{Member, Members},
-    platform::{Call, Caller, Platform, Protocol},
-    sync::{self, Clock, Shared, Synced, exchange, hear_news, tell_news},
+    sync::{self, Shared, Synced, exchange, hear_news, tell_news},
+    time::{Rounds, at_most, in_time},
 };
 
 /// How long another host may take to connect or to answer a ping.
@@ -79,14 +82,20 @@ const MAX_NAMED: usize = 10;
 /// The verdicts on hosts that are worth calling, the likeliest first.
 const SEEMS_UP: [Liveness; 2] = [Liveness::Alive, Liveness::Unknown];
 
-pub struct Daemon<P> {
-    platform: P,
+pub struct Daemon<P: Platform> {
+    timer: P::Timer,
+    entropy: P::Entropy,
+    log: P::Log,
+    tasks: P::Tasks,
+    network: P::Network,
+    commands: P::Commands,
     /// Held for the whole of each announcement, so that the last one saved is
     /// the newest. It has its own lock so that a slow disk delays nothing else.
-    announcer: Mutex<Announcer>,
-    pub(crate) id: HostId,
-    pub(crate) members: Arc<Members>,
-    known: Shared,
+    announcing: Mutex<Announcing<P::Directory>>,
+
+    id: HostId,
+    members: Arc<Members>,
+    known: Shared<P::Clock>,
     /// This host's session. Take this lock before the registry's.
     heart: Mutex<Heart>,
     checks: Semaphore,
@@ -98,16 +107,16 @@ pub struct Daemon<P> {
     strangers: Mutex<BTreeSet<HostId>>,
 }
 
-/// What a daemon starts with.
-pub struct Setup {
+struct Announcing<D: Directory> {
+    announcer: Announcer,
+    home: LockedHome<D>,
+}
+
+/// What kind of daemon to run.
+pub struct Options {
     pub working_key: WorkingKey,
     pub members: Arc<Members>,
-    /// This host's last announcement, if it ever made one.
-    pub saved: Option<Announcement>,
     pub sync_every: Interval,
-    pub clock: Clock,
-    /// Decides whom this host calls and when, and nothing that must be secret.
-    pub seed: u64,
 }
 
 /// What a sync is about.
@@ -124,38 +133,53 @@ impl<P: Platform> Daemon<P> {
     /// # Panics
     ///
     /// If this host is not a member.
-    pub fn new(setup: Setup, platform: P) -> Result<Arc<Self>> {
-        let Setup {
+    pub fn new(effects: Effects<P>, options: Options) -> Result<Arc<Self>> {
+        let Effects {
+            clock,
+            timer,
+            entropy,
+            log,
+            tasks,
+            home,
+            network,
+            commands,
+        } = effects;
+        let Options {
             working_key,
             members,
-            saved,
             sync_every,
-            clock,
-            seed,
-        } = setup;
+        } = options;
+
         let working_key = Arc::new(working_key);
         let id = working_key.id();
         let registry = Registry::new(members.iter().map(|member| member.id));
-        let known = Shared::with(registry, clock, seed);
+        let known = Shared::new(clock, entropy.secret(), registry);
 
-        if let Some(announcement) = saved {
+        if let Some(announcement) = home.announcement()? {
             ensure!(
                 announcement.author() == id,
                 "the announcement saved here belongs to another host, {}",
                 announcement.author()
             );
-            warn_if_ahead(&platform, announcement.time(), &known);
+            warn_if_ahead(&log, known.now(), announcement.time());
             known.merge(announcement);
         }
 
-        let now = known.now();
-        let heart = known.update(|registry| {
-            Heart::open(working_key.clone(), registry, sync_every, now, secret())
-        });
+        let (now, secret) = (known.now(), Secret::from_random(entropy.secret()));
+        let heart = known
+            .update(|registry| Heart::open(working_key.clone(), registry, sync_every, now, secret));
 
         Ok(Arc::new(Self {
-            platform,
-            announcer: Mutex::new(Announcer::new(working_key)),
+            timer,
+            entropy,
+            log,
+            tasks,
+            network,
+            commands,
+            announcing: Mutex::new(Announcing {
+                announcer: Announcer::new(working_key),
+                home,
+            }),
             id,
             members,
             known,
@@ -167,32 +191,55 @@ impl<P: Platform> Daemon<P> {
         }))
     }
 
+    pub(crate) fn id(&self) -> HostId {
+        self.id
+    }
+
+    pub(crate) fn members(&self) -> &Members {
+        &self.members
+    }
+
+    pub(crate) fn timer(&self) -> &P::Timer {
+        &self.timer
+    }
+
+    pub(crate) fn tasks(&self) -> &P::Tasks {
+        &self.tasks
+    }
+
+    pub(crate) fn commands(&self) -> &P::Commands {
+        &self.commands
+    }
+
     /// What this host knows of the band.
-    pub fn known(&self) -> &Shared {
+    pub fn known(&self) -> &Shared<P::Clock> {
         &self.known
     }
 
     /// Takes part in the band until `stop` is done. If that ended well, tells
     /// the band that this host has stopped on purpose.
     pub async fn run(self: Arc<Self>, stop: impl Future<Output = Result<()>>) -> Result<()> {
-        let mut tasks = JoinSet::new();
+        let mut running = JoinSet::new();
 
         for &peer in self.peers() {
-            tasks.spawn(self.platform.wrap(self.clone().gossip(peer)));
+            let gossip = self.clone().gossip(peer);
+            self.tasks.spawn_in(&mut running, gossip);
         }
 
-        tasks.spawn(self.platform.wrap(self.clone().keep_time()));
-        tasks.spawn(self.platform.wrap(self.clone().follow_news()));
-        tasks.spawn(self.platform.wrap(self.clone().settle()));
+        self.tasks.spawn_in(&mut running, self.clone().keep_time());
+        self.tasks
+            .spawn_in(&mut running, self.clone().follow_news());
+        self.tasks.spawn_in(&mut running, self.clone().settle());
         let result = tokio::select! {
             // A fixed order, because a simulated run must repeat exactly.
             biased;
             result = stop => result,
             () = self.answer_calls() => Err(anyhow!("the network endpoint stopped")),
-            Some(_) = tasks.join_next() => Err(anyhow!("a background task stopped")),
+            never = local::serve(&self) => never,
+            Some(_) = running.join_next() => Err(anyhow!("a background task stopped")),
         };
         // Once these have ended, no beat can follow the farewell.
-        tasks.shutdown().await;
+        running.shutdown().await;
 
         if result.is_ok() {
             self.say_farewell().await;
@@ -202,11 +249,12 @@ impl<P: Platform> Daemon<P> {
     }
 
     pub(crate) fn log(&self, line: fmt::Arguments<'_>) {
-        self.platform.log(line);
+        self.log.line(line);
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        tokio::spawn(self.platform.wrap(task));
+    /// A secret for a new session.
+    fn secret(&self) -> Secret {
+        Secret::from_random(self.entropy.secret())
     }
 
     fn peers(&self) -> impl Iterator<Item = &Member> {
@@ -217,20 +265,21 @@ impl<P: Platform> Daemon<P> {
     /// it by gossip.
     pub fn announce(&self, payload: Payload) -> Result<Timestamp> {
         // Waiting would pile announcements up behind a disk that never answers.
-        let Ok(mut announcer) = self.announcer.try_lock() else {
+        let Ok(mut announcing) = self.announcing.try_lock() else {
             bail!("an earlier announcement is still being saved");
         };
 
+        let Announcing { announcer, home } = &mut *announcing;
         let announcement = announcer.sign(&self.known.read(), self.known.now(), payload);
         let time = announcement.time();
         // The disk comes first. If another host could see the announcement
         // before a crash lost it, this host might use the time again.
-        self.platform.save(&announcement)?;
+        home.save(&announcement)?;
         ensure!(
             self.known.merge(announcement) == Merged::Kept,
             "the band had a later announcement of this host than its own disk; announce again"
         );
-        warn_if_ahead(&self.platform, time, &self.known);
+        warn_if_ahead(&self.log, self.known.now(), time);
 
         Ok(time)
     }
@@ -238,17 +287,15 @@ impl<P: Platform> Daemon<P> {
     /// Counts off this host's ticks: at each, it shows that it is up and looks
     /// for hosts that have gone quiet.
     async fn keep_time(self: Arc<Self>) {
-        let mut ticks = interval(self.sync_every.duration());
-        // A host that was frozen must not count the ticks it missed.
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut ticks = Rounds::new(&self.timer, self.sync_every.duration());
 
         loop {
-            ticks.tick().await;
+            ticks.next().await;
             self.beat();
             let quiet = self.known.update(|registry| registry.tick(self.sync_every));
 
             for peer in quiet.iter().filter_map(|id| self.members.get(id)) {
-                self.spawn(self.clone().check(*peer));
+                self.tasks.spawn(self.clone().check(*peer));
             }
         }
     }
@@ -264,9 +311,9 @@ impl<P: Platform> Daemon<P> {
             ));
         }
 
-        let now = self.known.now();
+        let (now, secret) = (self.known.now(), self.secret());
         self.known
-            .update(|registry| heart.beat(registry, now, secret()));
+            .update(|registry| heart.beat(registry, now, secret));
     }
 
     /// Dials a host that has gone quiet, to tell one that has died from one
@@ -297,13 +344,12 @@ impl<P: Platform> Daemon<P> {
     /// Acts on what syncs have brought in: logs who came and went, opens a new
     /// session if the band had a later one, and passes on news.
     async fn follow_news(self: Arc<Self>) {
-        let mut rounds = interval(NEWS_INTERVAL);
-        rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut rounds = Rounds::new(&self.timer, NEWS_INTERVAL);
         let mut seen = BTreeMap::new();
         let mut news = BTreeSet::new();
 
         loop {
-            rounds.tick().await;
+            rounds.next().await;
             self.log_changes(&mut seen);
 
             if lock(&self.heart).is_superseded(&self.known.read()) {
@@ -328,11 +374,10 @@ impl<P: Platform> Daemon<P> {
     /// hosts miss some of it. A host that starts catches up in the same way,
     /// because its own session is news.
     async fn settle(self: Arc<Self>) {
-        let mut rounds = interval(NEWS_INTERVAL);
-        rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut rounds = Rounds::new(&self.timer, NEWS_INTERVAL);
 
         loop {
-            rounds.tick().await;
+            rounds.next().await;
             let left = self.settling.load(Ordering::Relaxed);
 
             if left == 0 {
@@ -410,24 +455,25 @@ impl<P: Platform> Daemon<P> {
     ) -> JoinSet<bool> {
         let topic = Topic::News(Arc::new(news.clone()));
 
-        self.some_peers(preferred)
-            .into_iter()
-            .map(|peer| {
-                let (daemon, topic) = (self.clone(), topic.clone());
+        let mut calls = JoinSet::new();
 
-                self.platform
-                    .wrap(async move { daemon.sync(&peer, &topic).await.is_ok() })
-            })
-            .collect()
+        for peer in self.some_peers(preferred) {
+            let (daemon, topic) = (self.clone(), topic.clone());
+            self.tasks.spawn_in(&mut calls, async move {
+                daemon.sync(&peer, &topic).await.is_ok()
+            });
+        }
+
+        calls
     }
 
     /// Tells the band that this host is stopping, so that nobody waits for it.
     async fn say_farewell(self: &Arc<Self>) {
         {
             let mut heart = lock(&self.heart);
-            let now = self.known.now();
+            let (now, secret) = (self.known.now(), self.secret());
             self.known
-                .update(|registry| heart.stop(registry, now, secret()));
+                .update(|registry| heart.stop(registry, now, secret));
         }
         // A host that finds all others silent may itself be the one that was
         // cut off, and be back by now.
@@ -439,7 +485,9 @@ impl<P: Platform> Daemon<P> {
                 told |= synced.unwrap_or(false);
             }
         };
-        drop(timeout(FAREWELL_TIMEOUT, finish).await);
+
+        // Whoever has not answered by then was not told.
+        let _in_time = at_most(&self.timer, FAREWELL_TIMEOUT, finish).await;
 
         if !told {
             self.log(format_args!("stopping, but could not tell any other host"));
@@ -453,13 +501,12 @@ impl<P: Platform> Daemon<P> {
         // On average this host then starts one sync in every `sync_every`.
         let cycle = self.sync_every.duration() * self.peers().count() as u32;
         let wait = self.known.roll(|dice| dice.random());
-        sleep(cycle.mul_f64(wait)).await;
-        let mut turns = interval(cycle);
-        turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        self.timer.sleep(cycle.mul_f64(wait)).await;
+        let mut turns = Rounds::new(&self.timer, cycle);
         let mut failing = false;
 
         loop {
-            turns.tick().await;
+            turns.next().await;
             let result = self.sync(&peer, &Topic::Everything).await;
 
             // Only changes are logged, so a host that stays down costs a line.
@@ -480,7 +527,7 @@ impl<P: Platform> Daemon<P> {
             Topic::News(_) => (Protocol::News, "telling news"),
         };
         let mut call = self.dial(member, protocol).await?;
-        let synced = in_time(what, EXCHANGE_TIMEOUT, async {
+        let synced = in_time(&self.timer, what, EXCHANGE_TIMEOUT, async {
             let (send, receive) = call.streams();
             let synced = match topic {
                 Topic::Everything => exchange(known, id, send, &mut *receive).await?,
@@ -527,8 +574,8 @@ impl<P: Platform> Daemon<P> {
     /// once.
     pub(crate) async fn ping(&self, member: &Member) -> Result<Duration> {
         let mut call = self.dial(member, Protocol::Ping).await?;
-        let start = Instant::now();
-        in_time("answering", REPLY_TIMEOUT, async {
+        let start = self.timer.elapsed();
+        in_time(&self.timer, "answering", REPLY_TIMEOUT, async {
             let (send, receive) = call.streams();
             send.write_all(&PING).await?;
             send.shutdown().await?;
@@ -538,21 +585,26 @@ impl<P: Platform> Daemon<P> {
             Ok(())
         })
         .await?;
-        let took = start.elapsed();
+        let took = self.timer.elapsed().saturating_sub(start);
         self.known.answered(&member.id);
         call.hang_up();
         Ok(took)
     }
 
-    async fn dial(&self, member: &Member, protocol: Protocol) -> Result<P::Call> {
+    async fn dial(
+        &self,
+        member: &Member,
+        protocol: Protocol,
+    ) -> Result<<P::Network as Network>::Call> {
         let what = format!("connecting to {}", member.address);
-        in_time(&what, REPLY_TIMEOUT, self.platform.dial(member, protocol)).await
+        let call = self.network.dial(member, protocol);
+        in_time(&self.timer, &what, REPLY_TIMEOUT, call).await
     }
 
     async fn answer_calls(self: &Arc<Self>) {
-        while let Some(caller) = self.platform.accept().await {
+        while let Some(caller) = self.network.accept().await {
             let daemon = self.clone();
-            self.spawn(async move {
+            self.tasks.spawn(async move {
                 let id = caller.id;
 
                 if let Err(e) = daemon.answer(caller).await {
@@ -562,14 +614,14 @@ impl<P: Platform> Daemon<P> {
         }
     }
 
-    async fn answer(&self, caller: Caller<P::Call>) -> Result<()> {
+    async fn answer(&self, caller: Caller<<P::Network as Network>::Call>) -> Result<()> {
         let Caller {
             id,
             protocol,
             mut call,
         } = caller;
 
-        in_time("serving it", EXCHANGE_TIMEOUT, async {
+        in_time(&self.timer, "serving it", EXCHANGE_TIMEOUT, async {
             let (send, receive) = call.streams();
 
             match protocol {
@@ -589,18 +641,18 @@ impl<P: Platform> Daemon<P> {
         .await?;
         // Dropping the call discards whatever is still in flight, so wait for
         // the caller to hang up. It gives up within this time itself.
-        drop(timeout(EXCHANGE_TIMEOUT, call.hung_up()).await);
+        let _in_time = at_most(&self.timer, EXCHANGE_TIMEOUT, call.hung_up()).await;
         Ok(())
     }
 }
 
 /// Says so if this host's last announcement, dated `time`, is well ahead of its
 /// clock. The band keeps the right one all the same, but shows a wrong date.
-fn warn_if_ahead(platform: &impl Platform, time: Timestamp, known: &Shared) {
-    let ahead = time.ahead_of(known.now());
+fn warn_if_ahead(log: &impl Log, now: WallTime, time: Timestamp) {
+    let ahead = time.ahead_of(now);
 
     if ahead.duration() > CLOCK_TOLERANCE {
-        platform.log(format_args!(
+        log.line(format_args!(
             "this host's last announcement is dated {time}, {ahead} ahead of \
              its clock. The clock is behind now, or was ahead before. Until it \
              passes that date, new announcements are dated just after the last"
@@ -614,10 +666,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn secret() -> Secret {
-    Secret::from_random(rand::random())
-}
-
 /// Returns whether one of `calls` has succeeded, as soon as one does. If there
 /// are none, because no peer seems to be up, the regular syncs must do.
 async fn reached_any(mut calls: JoinSet<bool>) -> bool {
@@ -629,17 +677,6 @@ async fn reached_any(mut calls: JoinSet<bool>) -> bool {
 
     calls.detach_all();
     reached
-}
-
-pub(crate) async fn in_time<T>(
-    what: &str,
-    limit: Duration,
-    step: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    match timeout(limit, step).await {
-        Ok(result) => result.with_context(|| format!("{what} failed")),
-        Err(_) => bail!("{what} took over {limit:?}"),
-    }
 }
 
 async fn pong(

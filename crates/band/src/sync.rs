@@ -21,7 +21,6 @@
 use std::{
     collections::BTreeSet,
     sync::{Mutex, PoisonError},
-    time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -41,6 +40,8 @@ use tokio::{
     try_join,
 };
 
+use crate::effects::Clock;
+
 /// Name each protocol and its version when a connection opens.
 pub const ALPN: &[u8] = b"band/sync/3";
 pub const NEWS_ALPN: &[u8] = b"band/news/0";
@@ -49,29 +50,23 @@ pub const NEWS_ALPN: &[u8] = b"band/news/0";
 /// band each way, so a larger one needs another way to compare.
 pub const MAX_MEMBERS: usize = 1_000;
 
-/// Reads a host's clock.
-pub type Clock = Box<dyn Fn() -> WallTime + Send + Sync>;
-
 /// What one host knows of its band, shared by all the tasks of its daemon, with
 /// the clock and the dice that they go by.
-pub struct Shared {
-    registry: watch::Sender<Registry>,
-    clock: Clock,
+pub struct Shared<C> {
+    clock: C,
+    /// Decides whom to call, when, and in what order. None of that is secret.
     dice: Mutex<StdRng>,
+
+    registry: watch::Sender<Registry>,
 }
 
-impl Shared {
-    /// Goes by this machine's clock, and by dice that nobody can foresee.
-    pub fn new(registry: Registry) -> Self {
-        let clock = Box::new(|| SystemTime::now().into());
-        Self::with(registry, clock, rand::random())
-    }
-
-    pub fn with(registry: Registry, clock: Clock, seed: u64) -> Self {
+impl<C: Clock> Shared<C> {
+    /// The same `seed` rolls the same dice.
+    pub fn new(clock: C, seed: [u8; 32], registry: Registry) -> Self {
         Self {
-            registry: watch::Sender::new(registry),
             clock,
-            dice: Mutex::new(StdRng::seed_from_u64(seed)),
+            dice: Mutex::new(StdRng::from_seed(seed)),
+            registry: watch::Sender::new(registry),
         }
     }
 
@@ -94,7 +89,7 @@ impl Shared {
     }
 
     pub fn now(&self) -> WallTime {
-        (self.clock)()
+        self.clock.now()
     }
 
     pub fn merge(&self, record: impl Into<Record>) -> Merged {
@@ -134,7 +129,7 @@ pub enum Synced {
 /// Records take effect as they arrive, so an exchange that breaks off still
 /// makes progress. Nothing here limits how long the other end may take.
 pub async fn exchange(
-    known: &Shared,
+    known: &Shared<impl Clock>,
     peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
@@ -179,7 +174,7 @@ pub async fn exchange(
 /// Tells `peer` the news about `authors`, and learns what it knows of them
 /// itself. Leaves out those of whom this host holds nothing.
 pub async fn tell_news(
-    known: &Shared,
+    known: &Shared<impl Clock>,
     peer: &HostId,
     authors: &BTreeSet<HostId>,
     mut send: impl AsyncWrite + Unpin,
@@ -196,7 +191,7 @@ pub async fn tell_news(
 
 /// The other end of [`tell_news`].
 pub async fn hear_news(
-    known: &Shared,
+    known: &Shared<impl Clock>,
     peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
@@ -214,7 +209,7 @@ pub async fn hear_news(
 /// The end of any exchange of digests: gives the records that are `missing` at
 /// the other end, which sent `theirs`, and takes those that are missing here.
 async fn trade(
-    known: &Shared,
+    known: &Shared<impl Clock>,
     peer: &HostId,
     theirs: &Digest,
     mut missing: Vec<Record>,
@@ -263,7 +258,7 @@ async fn trade(
 /// Lets go of the lock after each heartbeat. The first one from a session can
 /// take a thousand hashes to check, and a host that starts gets one from every
 /// member.
-fn hear(known: &Shared, digest: &Digest) {
+fn hear(known: &Shared<impl Clock>, digest: &Digest) {
     for (id, heartbeat) in digest.heartbeats() {
         known.hear(id, heartbeat);
     }

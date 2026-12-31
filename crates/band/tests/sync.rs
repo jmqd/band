@@ -120,6 +120,11 @@ fn both(a: &Registry, b: &Registry) -> Registry {
     both
 }
 
+/// What a host knows, by a clock and dice that make no difference to a test.
+fn shared(registry: Registry) -> Shared<WallTime> {
+    Shared::new(ANY_TIME, [0; 32], registry)
+}
+
 /// Runs `test` on a clock that jumps ahead whenever every task is waiting, so
 /// an exchange that hangs fails at once.
 fn run<T>(test: impl Future<Output = T>) -> T {
@@ -137,7 +142,7 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 
 /// Syncs the first two hosts over a pipe that holds `width` bytes. The first
 /// reads only `cut` bytes before the connection breaks.
-fn sync(a: &Shared, b: &Shared, width: usize, cut: u64) -> [Result<Synced>; 2] {
+fn sync(a: &Shared<WallTime>, b: &Shared<WallTime>, width: usize, cut: u64) -> [Result<Synced>; 2] {
     run(async {
         let (near, far) = duplex(width);
         // Each future owns its end, so that when one gives up the other sees
@@ -157,8 +162,8 @@ fn sync(a: &Shared, b: &Shared, width: usize, cut: u64) -> [Result<Synced>; 2] {
 
 /// `teller` tells the other what it knows of `authors`.
 fn news(
-    teller: &Shared,
-    listener: &Shared,
+    teller: &Shared<WallTime>,
+    listener: &Shared<WallTime>,
     authors: &BTreeSet<HostId>,
     width: usize,
 ) -> [Result<Synced>; 2] {
@@ -224,7 +229,7 @@ proptest! {
         let expected = both(&a, &b).digest();
         let missing = counts(&a).iter().zip(counts(&b)).filter(|(a, b)| *a < b).count();
         let enough = (4 + 32 + 2 * counts(&a).len()) + (4 + 32 * missing);
-        let (a, b) = (Shared::new(a), Shared::new(b));
+        let (a, b) = (shared(a), shared(b));
         for result in sync(&a, &b, width, enough as u64) {
             prop_assert!(matches!(result, Ok(Synced::Alike)), "{result:?}");
         }
@@ -246,7 +251,7 @@ proptest! {
         }
         let ahead = counts(&before).iter().zip(&claims).filter(|(ours, claim)| ours < claim).count();
         let sent = [frame(&summary), frame(&link.repeat(ahead + extra))].concat();
-        let registry = Shared::new(before);
+        let registry = shared(before);
         let _outcome = run(exchange(&registry, &KEYS[1].id(), tokio::io::sink(), &sent[..]));
         prop_assert_eq!(registry.read().digest(), digest);
     }
@@ -264,7 +269,7 @@ proptest! {
         let others: BTreeSet<_> = KEYS.iter().map(|key| key.id()).filter(|id| !about.contains(id)).collect();
         let expected = both(&a, &b).digest_about(&about);
         let before = [&a, &b].map(|host| host.digest_about(&others));
-        let hosts = [Shared::new(a), Shared::new(b)];
+        let hosts = [shared(a), shared(b)];
         for result in news(&hosts[0], &hosts[1], &about, width) {
             prop_assert!(result.is_ok(), "{result:?}");
         }
@@ -281,7 +286,7 @@ proptest! {
         width in 1..20_000usize,
     ) {
         let expected = both(&a, &b).digest();
-        let (a, b) = (Shared::new(a), Shared::new(b));
+        let (a, b) = (shared(a), shared(b));
         for result in sync(&a, &b, width, u64::MAX) {
             prop_assert!(result.is_ok(), "{result:?}");
         }
@@ -297,7 +302,7 @@ proptest! {
     ) {
         let (before_a, before_b) = (a.clone(), b.clone());
         let expected = both(&a, &b);
-        let (a, b) = (Shared::new(a), Shared::new(b));
+        let (a, b) = (shared(a), shared(b));
         let _broken = sync(&a, &b, 1 << 16, cut);
 
         // Nothing was lost and nothing was invented.
@@ -332,7 +337,7 @@ proptest! {
         let peer = KEYS[1].id();
 
         for is_news in [false, true] {
-            let registry = Shared::new(before.clone());
+            let registry = shared(before.clone());
             let result = if is_news {
                 run(hear_news(&registry, &peer, tokio::io::sink(), &sent[..]))
             } else {
@@ -412,7 +417,7 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
         called.take_news();
         let mut calling = holding(&[]);
         let _heart = open(caller, &mut calling, 2);
-        let (calling, called) = (Shared::new(calling), Shared::new(called));
+        let (calling, called) = (shared(calling), shared(called));
 
         for result in sync(&calling, &called, 1 << 16, u64::MAX) {
             result.unwrap();
@@ -433,8 +438,9 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
 #[test]
 fn heartbeats_get_through_even_if_no_record_does() {
     // The second host also holds a record, which will not arrive.
-    let earlier = Shared::new(SESSIONS[1].clone());
-    let later = Shared::new(both(&SESSIONS[3], &holding(&RECORDS[..1])));
+    let earlier = shared(SESSIONS[1].clone());
+    let later = shared(both(&SESSIONS[3], &holding(&RECORDS[..1])));
+
     let digest = later.read().digest();
     let until_records = 4 + Summary::of(&digest).encode().len() + 4 + digest.encode().len();
     let [cut_off, _] = sync(&earlier, &later, 1 << 16, until_records as u64);
@@ -467,8 +473,11 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
             .map(|(_, member)| member.announcement.map_or(0, |a| a.as_bytes().len() + 4))
             .max()
             .unwrap() as u64;
-    let got = [(); 2].map(|()| {
-        let (asking, asked) = (Shared::new(empty()), Shared::new(full.clone()));
+
+    let got = [1, 2].map(|asked| {
+        let asking = shared(empty());
+        // Another host, so it rolls other dice.
+        let asked = Shared::new(ANY_TIME, [asked; 32], full.clone());
         let _cut_off = sync(&asking, &asked, 1 << 20, ten + 4);
         asking.read().digest()
     });
@@ -477,8 +486,8 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
 
 #[test]
 fn a_host_learns_whom_only_the_other_lists_as_a_member() {
-    let [ours, theirs] = [&KEYS[..2], &KEYS[..]]
-        .map(|keys| Shared::new(Registry::new(keys.iter().map(|key| key.id()))));
+    let [ours, theirs] =
+        [&KEYS[..2], &KEYS[..]].map(|keys| shared(Registry::new(keys.iter().map(|key| key.id()))));
 
     for key in &*KEYS {
         theirs.merge(announce(key, 1, b"up"));
@@ -494,7 +503,7 @@ fn a_host_learns_whom_only_the_other_lists_as_a_member() {
 
 #[test]
 fn a_frame_that_claims_to_be_huge_is_refused_unread() {
-    let registry = Shared::new(holding(&[]));
+    let registry = shared(holding(&[]));
     let result = run(async {
         let mut sent = vec![];
         let claim = u32::MAX.to_be_bytes();

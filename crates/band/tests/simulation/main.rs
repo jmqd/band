@@ -6,16 +6,22 @@
 
 #[path = "../common/bands.rs"]
 mod bands;
+mod disk;
 mod world;
 
 use std::{collections::BTreeSet, env, num::NonZero, sync::Mutex, thread, time::Duration};
 
-use band::platform::Protocol;
+use band::{effects::Protocol, home::Home};
 use band_core::{liveness::Liveness, record::Announcement, registry::Registry};
 use bands::{Description, Quality, description, descriptions};
+use disk::Disk;
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IteratorRandom};
-use tokio::runtime;
-use world::{Band, Place};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    runtime,
+    time::timeout,
+};
+use world::{Band, Entropy, Place};
 
 /// A frozen host must not count the time that it missed, or it would find
 /// everyone silent as soon as it thaws.
@@ -140,6 +146,12 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     let calls = |band: &Band| {
         [Protocol::Sync, Protocol::News].map(|kind| band.calls(teller, &(busy..busy + 1), kind))
     };
+
+    // Of the regular syncs, which come once an hour, one may fall in a minute.
+    let left_alone = |[syncs, told]: [usize; 2], band: &Band| {
+        let [syncs_now, told_now] = calls(band);
+        told_now == told && syncs_now <= syncs + 1
+    };
     // The first call of each kind fails too.
     let mut came = vec![];
     band.refuse(busy, move |protocol| {
@@ -153,7 +165,7 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     band.pass(MINUTE).await;
     let before = calls(&band);
     band.pass(MINUTE).await;
-    assert_eq!(calls(&band), before, "it leaves the other alone");
+    assert!(left_alone(before, &band));
 
     band.refuse(busy, |protocol| protocol != Protocol::Ping);
     let news = band.announce(teller, "hear, hear");
@@ -165,7 +177,7 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     band.pass(MINUTE).await;
     let after = calls(&band);
     band.pass(MINUTE).await;
-    assert_eq!(calls(&band), after, "it leaves the other alone again");
+    assert!(left_alone(after, &band));
 }
 
 /// Each piece of news misses a host now and then. With so many at once, that
@@ -288,6 +300,149 @@ async fn hosts_that_are_down_cost_a_line_each_and_hold_up_nobody() {
     }
 }
 
+/// A host's clock was a year ahead, and is set right while the host is down.
+/// Its next session then looks older than its last.
+#[tokio::test(start_paused = true)]
+async fn a_host_whose_clock_was_ahead_is_heard_again_once_it_is_right() {
+    const YEAR: i64 = 365 * 24 * 60 * 60 * 1000;
+    let mut band = Band::off(&Description::of(3), "1", 0);
+    band.set_clock(0, YEAR);
+    band.boot_all();
+    let ahead = band.announce(0, "from next year");
+    band.until_knows(1, 0, Some(&ahead)).await;
+    band.until_sees(1, 0, Liveness::Alive).await;
+    band.kill(0);
+    band.until_sees(1, 0, Liveness::Silent).await;
+
+    band.set_clock(0, 0);
+    band.boot(0);
+    band.until_sees(1, 0, Liveness::Alive).await;
+    assert!(band.logged(0, "ahead of its clock") > 0);
+    let right = band.announce(0, "from now on");
+    assert!(right.time() > ahead.time());
+
+    for host in band.hosts() {
+        band.until_knows(host, 0, Some(&right)).await;
+        band.until_sees(host, 0, Liveness::Alive).await;
+    }
+}
+
+/// Every operation that saving takes is tried as the last one before the disk
+/// fails, and then the power, with every number of changes undone.
+#[tokio::test(start_paused = true)]
+async fn a_power_cut_at_any_moment_loses_nothing_that_was_confirmed() {
+    const ENOUGH: usize = 6;
+
+    for operations in 0..=ENOUGH {
+        for undone in 0..4 {
+            let mut band = Band::start(&Description::of(1), 0);
+            let first = band.announce(0, "first");
+            let second = band.announce_on_failing_disk(0, "second", operations);
+            band.cut_power(0, undone);
+            band.boot(0);
+            let left = band.saved(0).expect("the first was confirmed");
+
+            match &second {
+                Some(second) => assert_eq!(left.as_bytes(), second.as_bytes()),
+                // It may have been saved all the same, but nobody was told so.
+                None => assert!(left.as_bytes() == first.as_bytes() || left.time() > first.time()),
+            }
+
+            assert!(
+                second.is_some() || operations < ENOUGH,
+                "some moments are left out"
+            );
+            let third = band.announce(0, "third");
+            assert!(third.time() > left.time(), "a time was used twice");
+        }
+    }
+}
+
+/// The same, for the keys. Losing one would make this another host.
+#[test]
+fn a_power_cut_at_any_moment_loses_no_key_that_was_printed() {
+    const ENOUGH: usize = 20;
+    let entropy = Entropy::new(StdRng::seed_from_u64(0));
+    let keygen = |disk: &Disk| {
+        let keys = Home::new(disk.clone()).keygen(&entropy)?;
+        anyhow::Ok((keys.working_key.id(), keys.endpoint_key.public()))
+    };
+
+    for operations in 0..=ENOUGH {
+        for undone in 0..8 {
+            let disk = Disk::default();
+            disk.fail_after(operations);
+            let printed = keygen(&disk).ok();
+            assert!(
+                printed.is_some() || operations < ENOUGH,
+                "some moments are left out"
+            );
+
+            // The process may die before the power does. The next one then
+            // finds keys that nobody has seen yet, and shows them.
+            let shown = if printed.is_none() && undone % 2 == 0 {
+                disk.crash();
+                Some(keygen(&disk).expect("the disk works again"))
+            } else {
+                printed
+            };
+            disk.lose_power(undone.min(disk.at_risk()));
+            let left = keygen(&disk).expect("the disk works again");
+            assert!(
+                shown.is_none_or(|shown| shown == left),
+                "{operations}, {undone}"
+            );
+        }
+    }
+}
+
+/// A daemon can die right after it renamed a file into place. The next one sees
+/// the file, and must not act on it while a power cut could still undo that.
+#[tokio::test(start_paused = true)]
+async fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
+    for operations in 0..6 {
+        for undone in 0..4 {
+            let mut band = Band::start(&Description::of(1), 0);
+            band.announce(0, "first");
+            band.announce_on_failing_disk(0, "second", operations);
+            band.kill(0);
+            band.boot(0);
+            let shown = band.saved(0).expect("the first was confirmed");
+            band.cut_power(0, undone);
+            band.boot(0);
+            let left = band.saved(0).expect("it was shown");
+            assert_eq!(left.as_bytes(), shown.as_bytes());
+        }
+    }
+}
+
+/// Whoever watches is told only what is new. That a member was heard again is
+/// not.
+#[tokio::test(start_paused = true)]
+async fn a_watcher_hears_each_change_and_nothing_else() {
+    let mut band = Band::start(&Description::of(3), 0);
+    let mut lines = BufReader::new(band.command(0, "watch").await).lines();
+    band.pass(MINUTE).await;
+    band.announce(1, "news");
+    band.pass(60 * MINUTE).await;
+    band.kill(2);
+    band.pass(MINUTE).await;
+    let mut said = vec![];
+
+    while let Ok(line) = timeout(MINUTE, lines.next_line()).await {
+        said.push(line.unwrap().expect("it goes on"));
+    }
+
+    let about = |host, what: &str| {
+        let is_such = |line: &&String| line.starts_with(&band.id(host)) && line.contains(what);
+        said.iter().filter(is_such).count()
+    };
+    assert_eq!(about(1, " news"), 1);
+    assert_eq!(about(2, " silent "), 1);
+    // Each of the three at the start, once alive, and the two changes.
+    assert!(said.len() <= 3 + 3 + 2, "{said:#?}");
+}
+
 /// Harms every band at random for a while, then heals it and checks that all
 /// its hosts agree on the last records confirmed.
 ///
@@ -330,6 +485,10 @@ fn a_seed_repeats_a_run_exactly() {
     }
 }
 
+fn is_same(a: &Option<Announcement>, b: &Option<Announcement>) -> bool {
+    a.as_ref().map(Announcement::as_bytes) == b.as_ref().map(Announcement::as_bytes)
+}
+
 fn setting(name: &str) -> Option<u64> {
     let text = env::var(name).ok()?;
     Some(text.parse().expect("a number"))
@@ -359,7 +518,7 @@ async fn harm(band: &mut Band, seed: u64) {
     for step in 0..STEPS {
         let host = dice.random_range(band.hosts());
 
-        match dice.random_range(0..12) {
+        match dice.random_range(0..15) {
             _ if down.remove(&host) => band.boot(host),
             _ if frozen.remove(&host) => band.thaw(host),
             0..5 => {
@@ -392,6 +551,33 @@ async fn harm(band: &mut Band, seed: u64) {
                 band.cut(&from, &to);
             }
             10 => band.mend(),
+            11 => {
+                const DAY: i64 = 24 * 60 * 60 * 1000;
+                band.set_clock(host, dice.random_range(-DAY..DAY));
+            }
+            12 => {
+                band.cut_power(host, dice.random_range(0..4));
+                down.insert(host);
+            }
+            13 => {
+                let payload = format!("step {step}");
+                let operations = dice.random_range(0..5);
+                let confirmed = band.announce_on_failing_disk(host, &payload, operations);
+                band.cut_power(host, dice.random_range(0..4));
+                down.insert(host);
+                // If it was not confirmed, it may be there or not.
+                let saved = band.saved(host);
+                assert!(confirmed.is_none() || is_same(&confirmed, &saved));
+                assert!(
+                    is_same(&last[host], &saved)
+                        || saved.is_some_and(|saved| {
+                            last[host]
+                                .as_ref()
+                                .is_none_or(|last| saved.time() > last.time())
+                        })
+                );
+                last[host] = band.saved(host);
+            }
             _ => band.degrade(
                 host,
                 Quality {

@@ -163,7 +163,7 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    let registry = Shared::new(registry);
+    let registry = Shared::new(ANY_TIME, [0; 32], registry);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime starts");

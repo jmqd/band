@@ -23,6 +23,10 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
+# Off for tests. What must not touch the world by itself turns them on.
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
 let_underscore_must_use = "warn"
 unused_result_ok = "warn"
 unwrap_used = "warn"

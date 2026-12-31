@@ -9,39 +9,39 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use anyhow::{Error, Result, anyhow, ensure};
 use band_core::{clock::WallTime, payload::Payload, registry::MemberView};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, split},
     task::JoinSet,
-    time::sleep,
 };
 
 use crate::{
     daemon::{Daemon, printable},
-    platform::Platform,
+    effects::{Commands, Platform, Tasks, Timer},
 };
 
-pub(crate) async fn serve<P: Platform>(daemon: &Arc<Daemon<P>>, socket: UnixListener) -> ! {
+type Stream<P> = <<P as Platform>::Commands as Commands>::Stream;
+
+pub(crate) async fn serve<P: Platform>(daemon: &Arc<Daemon<P>>) -> ! {
     loop {
-        let stream = match socket.accept().await {
-            Ok((stream, _)) => stream,
+        let stream = match daemon.commands().accept().await {
+            Ok(stream) => stream,
             Err(e) => {
                 daemon.log(format_args!("cannot accept a local command: {e}"));
                 // Most likely too many files are open, which may pass.
-                sleep(Duration::from_secs(1)).await;
+                daemon.timer().sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
-        let daemon = daemon.clone();
-        tokio::spawn(async move {
-            if let Err(e) = answer(&daemon, stream).await {
-                daemon.log(format_args!("cannot answer a local command: {e:#}"));
+        let handler = daemon.clone();
+        daemon.tasks().spawn(async move {
+            if let Err(e) = answer(&handler, stream).await {
+                handler.log(format_args!("cannot answer a local command: {e:#}"));
             }
         });
     }
 }
 
-async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: UnixStream) -> Result<()> {
-    let (read, mut write) = stream.into_split();
+async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: Stream<P>) -> Result<()> {
+    let (read, mut write) = split(stream);
     let mut read = BufReader::new(read);
     let (mut name, mut input) = (String::new(), vec![]);
     read.read_line(&mut name).await?;
@@ -60,11 +60,9 @@ async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: UnixStream) -> Res
         "rollcall" => call_roll(daemon, &mut write).await,
         "announce" => match Payload::new(input) {
             Ok(payload) => {
-                let daemon = daemon.clone();
-
-                tokio::task::spawn_blocking(move || daemon.announce(payload))
-                    .await?
-                    .map(|time| time.to_string())
+                let announcer = daemon.clone();
+                let announced = daemon.tasks().block(move || announcer.announce(payload));
+                announced.await?.map(|time| time.to_string())
             }
             Err(e) => Err(e.into()),
         },
@@ -146,16 +144,17 @@ async fn call_roll<P: Platform>(
     let mut round = JoinSet::new();
     let mut answered = 0;
 
-    for &member in daemon.members.iter() {
-        if member.id == daemon.id {
+    for &member in daemon.members().iter() {
+        if member.id == daemon.id() {
             answered += 1;
             let line = format!("{} this host\n", member.id);
             write.write_all(line.as_bytes()).await?;
             continue;
         }
 
-        let daemon = daemon.clone();
-        round.spawn(async move { (member.id, daemon.ping(&member).await) });
+        let caller = daemon.clone();
+        let ping = async move { (member.id, caller.ping(&member).await) };
+        daemon.tasks().spawn_in(&mut round, ping);
     }
 
     while let Some(finished) = round.join_next().await {
@@ -170,7 +169,7 @@ async fn call_roll<P: Platform>(
         write.write_all(line.as_bytes()).await?;
     }
 
-    let members = daemon.members.iter().len();
+    let members = daemon.members().iter().len();
     let tally = format!("{answered} of {members} members answered");
     ensure!(answered == members, "{tally}");
     Ok(tally)

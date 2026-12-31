@@ -1,7 +1,19 @@
+//! Reads the command line, and builds everything that touches the world.
+
+#![deny(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "what touches the world is passed in: see clippy.toml"
+)]
+
 use std::{io::Write, path::PathBuf};
 
 use anyhow::{Result, bail};
-use band::{home::Home, machine, members::Members};
+use band::{
+    home::Home,
+    machine::{Folder, Machine},
+};
 use band_core::interval::Interval;
 use clap::{Args, Parser, Subcommand};
 use tokio::{
@@ -75,21 +87,29 @@ enum Command {
     Watch(HomeArg),
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is where the parts of the world are built and passed in"
+)]
 fn main() -> Result<()> {
+    let command = Cli::parse().command;
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(run(Cli::parse().command));
+    // From here on, whatever touches the world does it through one of these.
+    let machine = Machine::new(runtime.handle().clone());
+    let result = runtime.block_on(run(command, &machine, &mut std::io::stdout()));
+    machine.log.flush();
     // Do not wait for an announcement that is stuck on a dead disk. Cutting it
     // off is no worse than a crash, which saving a record survives.
     runtime.shutdown_background();
     result
 }
 
-async fn run(command: Command) -> Result<()> {
-    let mut out = std::io::stdout();
+async fn run(command: Command, machine: &Machine, out: &mut impl Write) -> Result<()> {
+    let directory = |HomeArg { home }| machine.directory(home);
 
     match command {
-        Command::Keygen(HomeArg { home }) => {
-            let keys = Home::new(home).keygen()?;
+        Command::Keygen(home) => {
+            let keys = Home::new(directory(home)).keygen(&machine.entropy)?;
             writeln!(
                 out,
                 "{} {}",
@@ -102,22 +122,26 @@ async fn run(command: Command) -> Result<()> {
             members,
             sync_every,
         } => {
-            let members = Members::load(&members)?;
-            let result = machine::run(Home::new(home.home), members, sync_every).await;
-            machine::flush_log();
-            result?;
+            let members = machine.members(&members)?;
+            machine
+                .run_daemon(directory(home), members, sync_every, out)
+                .await?;
         }
         Command::Rollcall(home) => {
-            writeln!(out, "{}", ask(home, "rollcall", b"").await?)?;
+            let tally = ask(&directory(home), "rollcall", b"", out).await?;
+            writeln!(out, "{tally}")?;
         }
         Command::Announce { home, payload } => {
-            writeln!(out, "{}", ask(home, "announce", payload.as_bytes()).await?)?;
+            let time = ask(&directory(home), "announce", payload.as_bytes(), out).await?;
+            writeln!(out, "{time}")?;
         }
-        Command::Members(home) => drop(ask(home, "members", b"").await?),
-        Command::Watch(HomeArg { home }) => {
-            let mut socket = Home::new(home).connect().await?;
+        Command::Members(home) => {
+            ask(&directory(home), "members", b"", out).await?;
+        }
+        Command::Watch(home) => {
+            let mut socket = directory(home).connect().await?;
             socket.write_all(b"watch\n").await?;
-            answer(&mut socket).await?;
+            answer(&mut socket, out).await?;
         }
     }
 
@@ -125,24 +149,30 @@ async fn run(command: Command) -> Result<()> {
 }
 
 /// Runs a command in the local daemon, and returns what it says once done.
-async fn ask(HomeArg { home }: HomeArg, command: &str, input: &[u8]) -> Result<String> {
-    let mut socket = Home::new(home).connect().await?;
+async fn ask(
+    directory: &Folder,
+    command: &str,
+    input: &[u8],
+    out: &mut impl Write,
+) -> Result<String> {
+    let mut socket = directory.connect().await?;
     let request = [command.as_bytes(), b"\n", input].concat();
     socket.write_all(&request).await?;
     socket.shutdown().await?;
-    answer(&mut socket).await
+    answer(&mut socket, out).await
 }
 
-/// Prints each line of an answer except the last, and returns what the last one
-/// says after `done`.
-async fn answer(socket: &mut UnixStream) -> Result<String> {
+/// Writes each line of an answer to `out` except the last, and returns what the
+/// last one says after `done`.
+async fn answer(socket: &mut UnixStream, out: &mut impl Write) -> Result<String> {
     let mut lines = BufReader::new(socket).lines();
+
     while let Some(line) = lines.next_line().await? {
         match line.split_once(' ') {
             Some(("done", result)) => return Ok(result.to_owned()),
             Some(("error", e)) => bail!("{e}"),
             // Unlike `println!`, does not panic when the reader has gone.
-            _ => writeln!(std::io::stdout(), "{line}")?,
+            _ => writeln!(out, "{line}")?,
         }
     }
 

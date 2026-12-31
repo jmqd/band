@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, str::FromStr};
+use std::{collections::BTreeMap, net::SocketAddr, str::FromStr};
 
 use anyhow::{Context, Error, Result, bail, ensure};
 use band_core::identity::HostId;
@@ -48,9 +48,8 @@ impl Members {
         Ok(band)
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
-        let text =
-            fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    /// Reads a members file. Errors name it as `file`.
+    pub fn parse(text: &str, file: &str) -> Result<Self> {
         let mut band = Self(BTreeMap::new());
 
         for (index, line) in text.lines().enumerate() {
@@ -62,7 +61,7 @@ impl Members {
 
             line.parse()
                 .and_then(|member| band.add(member))
-                .with_context(|| format!("{}:{}", path.display(), index + 1))?;
+                .with_context(|| format!("{file}:{}", index + 1))?;
         }
 
         Ok(band)

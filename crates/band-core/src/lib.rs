@@ -27,6 +27,13 @@
 //! its promise from the moment it exists, so nothing checks it again. What
 //! another host only claims has a type that says so, until it is proven.
 
+#![deny(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the core takes the time and its secrets as values: see clippy.toml"
+)]
+
 pub mod announcer;
 pub mod chain;
 pub mod clock;

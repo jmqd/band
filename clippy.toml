@@ -1,1 +1,110 @@
 allow-unwrap-in-tests = true
+
+# Whatever reads a clock, rolls dice, starts a task, or touches a disk, a network
+# or global state. Band may not do any of that by itself: it is given an object
+# for each, from `band::effects`. Only `band::machine` is exempt, and the `main`
+# that builds it. Tests are too, because the lints are off there.
+disallowed-methods = [
+    # Time
+    { path = "std::time::Instant::now", reason = "use an injected `Timer`" },
+    { path = "std::time::Instant::elapsed", reason = "use an injected `Timer`" },
+    { path = "std::time::SystemTime::now", reason = "use an injected `Clock`" },
+    { path = "std::time::SystemTime::elapsed", reason = "use an injected `Clock`" },
+    { path = "std::thread::sleep", reason = "use an injected `Timer`" },
+    { path = "tokio::time::Instant::now", reason = "use an injected `Timer`" },
+    { path = "tokio::time::Instant::elapsed", reason = "use an injected `Timer`" },
+    { path = "tokio::time::sleep", reason = "use an injected `Timer`" },
+    { path = "tokio::time::sleep_until", reason = "use an injected `Timer`" },
+    { path = "tokio::time::interval", reason = "use `time::Rounds`" },
+    { path = "tokio::time::interval_at", reason = "use `time::Rounds`" },
+    { path = "tokio::time::timeout", reason = "use `time::at_most`" },
+    { path = "tokio::time::timeout_at", reason = "use `time::at_most`" },
+
+    # Chance
+    { path = "rand::random", reason = "use an injected `Entropy`, or `Shared::roll`" },
+    { path = "rand::random_bool", reason = "use `Shared::roll`" },
+    { path = "rand::random_iter", reason = "use an injected `Entropy`" },
+    { path = "rand::random_range", reason = "use `Shared::roll`" },
+    { path = "rand::random_ratio", reason = "use `Shared::roll`" },
+    { path = "rand::rng", reason = "use an injected `Entropy`, or `Shared::roll`" },
+    { path = "iroh::SecretKey::generate", reason = "use an injected `Entropy`" },
+
+    # Threads and tasks
+    { path = "std::thread::scope", reason = "use an injected `Tasks`" },
+    { path = "std::thread::spawn", reason = "use an injected `Tasks`" },
+    { path = "std::thread::Builder::spawn", reason = "use an injected `Tasks`" },
+    { path = "tokio::runtime::Handle::current", reason = "use an injected `Tasks`" },
+    { path = "tokio::runtime::Handle::spawn", reason = "use an injected `Tasks`" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "use an injected `Tasks`" },
+    { path = "tokio::runtime::Runtime::new", reason = "only `main` makes one" },
+    { path = "tokio::task::block_in_place", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::spawn", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::spawn_blocking", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::spawn_local", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::JoinSet::spawn", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::JoinSet::spawn_blocking", reason = "use an injected `Tasks`" },
+    { path = "tokio::task::JoinSet::spawn_on", reason = "use an injected `Tasks`" },
+
+    # Disk
+    { path = "std::fs::copy", reason = "use an injected `Directory`" },
+    { path = "std::fs::create_dir", reason = "use an injected `Directory`" },
+    { path = "std::fs::create_dir_all", reason = "use an injected `Directory`" },
+    { path = "std::fs::exists", reason = "use an injected `Directory`" },
+    { path = "std::fs::metadata", reason = "use an injected `Directory`" },
+    { path = "std::fs::read", reason = "use an injected `Directory`" },
+    { path = "std::fs::read_dir", reason = "use an injected `Directory`" },
+    { path = "std::fs::read_to_string", reason = "use an injected `Directory`" },
+    { path = "std::fs::remove_dir_all", reason = "use an injected `Directory`" },
+    { path = "std::fs::remove_file", reason = "use an injected `Directory`" },
+    { path = "std::fs::rename", reason = "use an injected `Directory`" },
+    { path = "std::fs::write", reason = "use an injected `Directory`" },
+    { path = "std::fs::DirBuilder::create", reason = "use an injected `Directory`" },
+    { path = "std::fs::File::create", reason = "use an injected `Directory`" },
+    { path = "std::fs::File::create_new", reason = "use an injected `Directory`" },
+    { path = "std::fs::File::open", reason = "use an injected `Directory`" },
+    { path = "std::fs::OpenOptions::open", reason = "use an injected `Directory`" },
+    { path = "std::path::Path::exists", reason = "use an injected `Directory`" },
+    { path = "std::path::Path::try_exists", reason = "use an injected `Directory`" },
+
+    # Network and sockets
+    { path = "iroh::Endpoint::builder", reason = "use an injected `Network`" },
+    { path = "std::net::TcpListener::bind", reason = "use an injected `Network`" },
+    { path = "std::net::TcpStream::connect", reason = "use an injected `Network`" },
+    { path = "std::net::UdpSocket::bind", reason = "use an injected `Network`" },
+    { path = "std::os::unix::net::UnixListener::bind", reason = "use an injected `Commands`" },
+    { path = "std::os::unix::net::UnixStream::connect", reason = "use an injected `Commands`" },
+    { path = "tokio::net::TcpListener::bind", reason = "use an injected `Network`" },
+    { path = "tokio::net::TcpStream::connect", reason = "use an injected `Network`" },
+    { path = "tokio::net::UdpSocket::bind", reason = "use an injected `Network`" },
+    { path = "tokio::net::UnixListener::bind", reason = "use an injected `Commands`" },
+    { path = "tokio::net::UnixStream::connect", reason = "use an injected `Commands`" },
+
+    # The process, and what it shares with everyone
+    { path = "std::env::args", reason = "only `main` reads the command line" },
+    { path = "std::env::current_dir", reason = "take a path as a parameter" },
+    { path = "std::env::var", reason = "take an option as a parameter" },
+    { path = "std::env::var_os", reason = "take an option as a parameter" },
+    { path = "std::io::stderr", reason = "use an injected `Log`" },
+    { path = "std::io::stdin", reason = "take a reader as a parameter" },
+    { path = "std::io::stdout", reason = "take a writer as a parameter" },
+    { path = "std::process::exit", reason = "return an error" },
+    { path = "std::process::Command::new", reason = "make it an effect of its own" },
+    { path = "tokio::signal::ctrl_c", reason = "take a future that says when to stop" },
+    { path = "tokio::signal::unix::signal", reason = "take a future that says when to stop" },
+
+    # Global state
+    { path = "std::sync::LazyLock::new", reason = "build it in `main`, and pass it in" },
+    { path = "std::sync::OnceLock::new", reason = "build it in `main`, and pass it in" },
+]
+disallowed-macros = [
+    { path = "std::dbg", reason = "use an injected `Log`" },
+    { path = "std::eprint", reason = "use an injected `Log`" },
+    { path = "std::eprintln", reason = "use an injected `Log`" },
+    { path = "std::print", reason = "take a writer as a parameter" },
+    { path = "std::println", reason = "take a writer as a parameter" },
+    { path = "std::thread_local", reason = "build it in `main`, and pass it in" },
+]
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "its order is left to chance; use a `BTreeMap`" },
+    { path = "std::collections::HashSet", reason = "its order is left to chance; use a `BTreeSet`" },
+]
