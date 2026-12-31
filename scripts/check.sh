@@ -1,11 +1,10 @@
 #!/bin/sh
 # Runs every check on band, or only the ones named. Changes no tracked file.
 #
-# The container tests make Docker networks and containers named band-e2e, and
-# remove them again, along with any that an interrupted run left. The images
-# band-linux and band-e2e, and a volume with the Linux build,
-# band-linux-target, stay. BAND_CHAOS_SEED and BAND_CHAOS_STEPS repeat or
-# lengthen the random test.
+# The power cuts leave no container behind, not even one from an interrupted
+# run. The images band-linux and band-power, and a volume with the Linux
+# build, band-linux-target, stay. BAND_LAB_SEED and BAND_LAB_STEPS repeat or
+# lengthen the random harm in the lab.
 #
 # `nix develop` provides every tool but Docker, Nix, Rust and Kani. Kani comes
 # from `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
@@ -26,7 +25,7 @@ Usage: ${0##*/} [CHECK...]
   lean   proofs about a model of a whole band
   fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
   lab    whole bands on a network that breaks; needs Docker and Nix
-  e2e    containers on a hostile network, and power cuts; needs Docker
+  power  power cuts, on a disk of their own; needs Docker
 
 With no CHECK, runs them all in this order. One more takes half an hour and
 runs only by name:
@@ -84,7 +83,7 @@ need_docker() {
 in_linux() {
 	need_docker
 	ensure docker build --quiet --target linux --tag band-linux \
-		--file e2e/Dockerfile . >/dev/null
+		--file lab/Dockerfile . >/dev/null
 	ensure docker run --rm --init --volume "$ROOT:/src:ro" --workdir /src \
 		--volume band-linux-target:/target --env CARGO_TARGET_DIR=/target "$@"
 }
@@ -97,19 +96,18 @@ linux() {
 lab() {
 	need_cmd nix
 	bands=$(nix eval --json --file lab/bands.nix) || err "lab/bands.nix is wrong"
-	in_linux --privileged --env BAND_LAB_BANDS="$bands" band-linux \
+	in_linux --privileged --env BAND_LAB_BANDS="$bands" \
+		--env BAND_LAB_SEED --env BAND_LAB_STEPS band-linux \
 		cargo test --locked --release --package band --test lab -- --ignored
 }
 
-e2e() {
+power() {
 	need_docker
-	docker ps --all --quiet --filter ancestor=band-e2e |
+	docker ps --all --quiet --filter ancestor=band-power |
 		xargs docker rm --force >/dev/null 2>&1
-	docker network ls --quiet --filter name=band-e2e- |
-		xargs docker network rm >/dev/null 2>&1
-	ensure docker build --quiet --tag band-e2e --file e2e/Dockerfile . >/dev/null
-	ensure cargo test --locked --package band --test containers -- \
-		--ignored --nocapture
+	ensure docker build --quiet --tag band-power --file lab/Dockerfile . \
+		>/dev/null
+	ensure cargo test --locked --package band --test power -- --ignored
 }
 
 # `cargo test` runs neither the Kani proofs nor the power cuts, which are what
@@ -131,10 +129,10 @@ main() {
 	ROOT=$(cd "$(dirname "$0")/.." && pwd) || err "cannot find the repository"
 	ensure cd "$ROOT"
 
-	[ $# -gt 0 ] || set -- lint test linux kani lean fuzz lab e2e
+	[ $# -gt 0 ] || set -- lint test linux kani lean fuzz lab power
 	for check in "$@"; do
 		case $check in
-		lint | linux | kani | lean | fuzz | lab | e2e | mutants) ;;
+		lint | linux | kani | lean | fuzz | lab | power | mutants) ;;
 		test) check=run_tests ;;
 		-h)
 			usage

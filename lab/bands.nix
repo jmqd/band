@@ -6,6 +6,21 @@
 # options of tc-netem(8). A pair of regions without a link hears nothing from
 # each other. Hosts in one region always have a perfect network.
 {
+  one-region.hosts.home = 5;
+
+  # The ends only hear of each other from the middle.
+  chain = {
+    hosts = {
+      left = 1;
+      middle = 1;
+      right = 1;
+    };
+    links = {
+      left.middle = { };
+      middle.right = { };
+    };
+  };
+
   two-regions = {
     hosts = {
       america = 10;

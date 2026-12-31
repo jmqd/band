@@ -40,6 +40,11 @@ fn descriptions() -> BTreeMap<String, Description> {
     serde_json::from_str(&bands).expect("lab/bands.nix describes bands")
 }
 
+/// The names of every band that the lab can start.
+pub fn bands() -> impl Iterator<Item = String> {
+    descriptions().into_keys()
+}
+
 /// A network of its own, which goes when this is dropped.
 pub struct Namespace(String);
 
@@ -188,7 +193,7 @@ impl Place for Region {
 
 /// A host, and what can happen to it.
 pub struct Machine {
-    name: String,
+    pub name: String,
     host: Host,
     namespace: Namespace,
     router: Arc<Namespace>,
@@ -244,6 +249,38 @@ impl Machine {
         let daemon = self.run_as(&self.host, &self.members);
         let before = self.daemon.lock().expect("no panic").replace(daemon);
         assert!(before.is_none(), "{} was already up", self.name);
+    }
+
+    fn take(&self) -> Running {
+        let daemon = self.daemon.lock().expect("no panic").take();
+        daemon.unwrap_or_else(|| panic!("{} is down", self.name))
+    }
+
+    /// Kills the daemon, which takes its memory with it. Unlike a power cut,
+    /// this keeps what the kernel had yet to write.
+    pub fn kill(&self) {
+        drop(self.take());
+    }
+
+    pub fn stop(&self) {
+        self.take().stops();
+    }
+
+    /// Stops the machine where it is, until it thaws. Its clock runs on.
+    pub fn freeze(&self) {
+        let daemon = self.daemon.lock().expect("no panic");
+        daemon.as_ref().expect("the machine is up").freeze();
+    }
+
+    pub fn thaw(&self) {
+        let daemon = self.daemon.lock().expect("no panic");
+        daemon.as_ref().expect("the machine is up").thaw();
+    }
+
+    /// Does this to all that the machine sends, until the next call: any
+    /// options of tc-netem(8), or none for a perfect network.
+    pub fn degrade(&self, netem: &str) {
+        self.namespace.netem("eth0", netem);
     }
 }
 
@@ -334,8 +371,12 @@ impl Lab {
         region.unwrap_or_else(|| panic!("{} has no region {name}", self.band))
     }
 
+    pub fn regions(&self) -> impl Iterator<Item = &Region> {
+        self.regions.values()
+    }
+
     pub fn machines(&self) -> impl Iterator<Item = &Machine> {
-        self.regions.values().flat_map(|region| &region.machines)
+        self.regions().flat_map(|region| &region.machines)
     }
 }
 

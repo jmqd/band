@@ -5,8 +5,7 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
-# The band binary, plus the tools that tests use to break its network and cut
-# its power.
+# The band binary, plus the tools that tests use to cut its power.
 FROM linux AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -21,6 +20,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends e2fsprogs iproute2 \
+    && apt-get install --yes --no-install-recommends e2fsprogs \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /band /usr/local/bin/band

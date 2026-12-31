@@ -164,9 +164,18 @@ impl Running {
         running
     }
 
+    /// Stops the process where it is, as when a virtual machine is paused.
+    pub fn freeze(&self) {
+        assert!(signal("STOP", self.0.id()));
+    }
+
+    pub fn thaw(&self) {
+        assert!(signal("CONT", self.0.id()));
+    }
+
     /// Asks the daemon to stop, and checks that it does.
     pub fn stops(mut self) {
-        assert!(terminate(self.0.id()));
+        assert!(signal("TERM", self.0.id()));
         let exit = eventually("the daemon stops", || {
             self.0.try_wait().expect("the daemon can be waited for")
         });
@@ -274,17 +283,17 @@ fn finish(mut command: Command) -> Output {
     match output.recv_timeout(PATIENCE) {
         Ok(output) => output.expect("the command can be waited for"),
         Err(_) => {
-            terminate(pid);
+            signal("TERM", pid);
             panic!("{command:?} did not end")
         }
     }
 }
 
-/// Sends SIGTERM through the shell, because small Linux images have no `kill`
+/// Sends a signal through the shell, because small Linux images have no `kill`
 /// program.
-fn terminate(pid: u32) -> bool {
+fn signal(name: &str, pid: u32) -> bool {
     let kill = Command::new("sh")
-        .args(["-c", &format!("kill {pid}")])
+        .args(["-c", &format!("kill -{name} {pid}")])
         .status();
     kill.expect("sh runs").success()
 }
