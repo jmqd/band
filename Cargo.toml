@@ -6,10 +6,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# No license is set yet, and crates.io rejects an upload without one.
-# Choose one before the first publish (most Rust crates use
-# "MIT OR Apache-2.0"), then add `license.workspace = true` to each crate.
-# license = ""
+license = "MIT"
 # repository = ""
 
 [workspace.dependencies]

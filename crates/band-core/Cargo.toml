@@ -3,6 +3,7 @@ name = "band-core"
 description = "Protocol core for band: state machines with no I/O"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
