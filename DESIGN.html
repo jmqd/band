@@ -132,8 +132,8 @@
     tr, li, .formula { break-inside: avoid; }
     a, a:visited { text-decoration: none; }
     tbody tr:nth-child(odd) { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    hr.eot { margin-top: 1.3em; }
-    hr.eot::after { font-size: 2.2em; }
+    hr.eot { margin-top: 0.9em; }
+    hr.eot::after { font-size: 1.3em; }
   }
 </style>
 </head>
@@ -311,7 +311,7 @@
   <li><strong>Should announcements use a cheaper signature?</strong> Speed gains little: an Apple M2 Max checks ML-DSA-87 in 44 µs and Ed25519 in 28 µs. Size counts more: 7.3 KB for the smallest announcement, against under 0.2 KB. But each sync lists every member in 146 bytes, so signatures outweigh that only when over 2% of the band has news. Working answer: ML-DSA-87 until announcements are frequent. The identity key will certify one working key per algorithm, so a kind can switch.</li>
   <li><strong>Should the band keep a common time?</strong> Timestamps order only what one host says, so nothing needs it yet. Working answer: leave clocks to NTP. Syncs could carry clock readings, to warn a host that is far off.</li>
   <li><strong>Should the sync interval change at runtime?</strong> Each host sets its own when it starts. At 30 s, an idle host in a test band of 100 sent 3.8 GB a month, which suggests 28 GB in a band of 1,000. A decree could hold one interval for the whole band, once there are voters.</li>
-  <li><strong>Can a host announce several named things?</strong> Today a new announcement replaces the last, so two programs on one host overwrite each other. Names would fix that, but each adds 72 bytes per host to every sync, and withdrawn ones must be remembered. One record that holds them all is cheaper, but a restored host would then undo newer ones. Working answer: one announcement, until something needs two.</li>
+  <li><strong>Can a host announce several named things?</strong> Today a new announcement replaces the last, so two programs on one host overwrite each other. Names would fix that, but each adds 72 bytes per host to every sync, and withdrawn ones must be remembered, or old copies bring them back. One record that holds them all is cheaper, but a restored host would then undo newer ones. Working answer: one announcement, until something needs two.</li>
   <li><strong>Who watches a lease?</strong> A dead host takes minutes to be called silent, and a lease may last 30 s. Working answer: hosts that wait for a lease watch the voters, not the gossip.</li>
   <li><strong>What may a host do that is cut off?</strong> It finds everyone else silent, so it could start every soft-claimed service itself. If it takes no new soft claims while most of the band looks silent, then the survivors of a real majority failure hold back too.</li>
   <li><strong>Who notices a broken service on a live host?</strong> Heartbeats show only that the daemon runs. Working answer: a separate health check. A restart also shows as a stop and a return, so whoever acts on a stop should first wait a moment.</li>
