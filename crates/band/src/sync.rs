@@ -47,9 +47,18 @@ pub const NEWS_ALPN: &[u8] = b"band/news/0";
 /// band each way, so a larger one needs another way to compare.
 pub const MAX_MEMBERS: usize = 1_000;
 
+/// How a sync went.
+#[derive(Debug)]
+pub enum Synced {
+    /// Both hosts held the same records already.
+    Alike,
+    /// They held different ones, or did not compare them all. The `strangers`
+    /// are members to the peer and not to this host.
+    Traded { strangers: BTreeSet<HostId> },
+}
+
 /// Returns once this host has every record that `peer`, at the other end, had
-/// to give, and has written every record that it lacked. What it returns are
-/// the hosts that are members to `peer` and not to this host.
+/// to give, and has written every record that it lacked.
 ///
 /// Records take effect as they arrive, so an exchange that breaks off still
 /// makes progress. Nothing here limits how long the other end may take.
@@ -58,7 +67,7 @@ pub async fn exchange(
     peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
-) -> Result<BTreeSet<HostId>> {
+) -> Result<Synced> {
     // Each step sends and receives at once. If both ends sent first, both
     // could fill the stream and wait forever for the other to read.
     let ours = lock(registry).digest();
@@ -82,7 +91,7 @@ pub async fn exchange(
         }
 
         lock(registry).answered(peer, now());
-        return Ok(BTreeSet::new());
+        return Ok(Synced::Alike);
     }
 
     let encoded = ours.encode();
@@ -97,15 +106,14 @@ pub async fn exchange(
 }
 
 /// Tells `peer` the news about `authors`, and learns what it knows of them
-/// itself. Leaves out those of whom this host holds nothing. Returns like
-/// [`exchange`].
+/// itself. Leaves out those of whom this host holds nothing.
 pub async fn tell_news(
     registry: &Mutex<Registry>,
     peer: &HostId,
     authors: &BTreeSet<HostId>,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
-) -> Result<BTreeSet<HostId>> {
+) -> Result<Synced> {
     let ours = lock(registry).digest_about(authors).encode();
     write_frame(&mut send, &ours).await?;
     let theirs = read_frame(&mut receive, Digest::max_len(authors.len())).await?;
@@ -121,7 +129,7 @@ pub async fn hear_news(
     peer: &HostId,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
-) -> Result<BTreeSet<HostId>> {
+) -> Result<Synced> {
     let theirs = read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)).await?;
     let theirs = Digest::decode(&theirs)?;
     let authors = theirs.authors();
@@ -141,7 +149,7 @@ async fn trade(
     mut missing: Vec<Record>,
     mut send: impl AsyncWrite + Unpin,
     mut receive: impl AsyncRead + Unpin,
-) -> Result<BTreeSet<HostId>> {
+) -> Result<Synced> {
     // A host that has just started asks many others at once. In a fixed order
     // they would all send it the same records first.
     missing.shuffle(&mut rand::rng());
@@ -178,7 +186,7 @@ async fn trade(
     };
     let ((), strangers) = try_join!(give, take)?;
     lock(registry).answered(peer, now());
-    Ok(strangers)
+    Ok(Synced::Traded { strangers })
 }
 
 /// Lets go of the lock after each heartbeat. The first one from a session can

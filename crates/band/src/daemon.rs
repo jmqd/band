@@ -5,6 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, LazyLock, Mutex,
+        atomic::{AtomicU32, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread,
@@ -12,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use band::sync::{self, exchange, hear_news, lock, now, tell_news};
+use band::sync::{self, Synced, exchange, hear_news, lock, now, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -61,6 +62,10 @@ const FANOUT: usize = 4;
 /// out together.
 const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How many syncs a host starts after news, at most, to see whether it missed
+/// any. A peer with another members file never holds the same records.
+const MAX_SETTLING_SYNCS: u32 = 10;
+
 /// How long a host that stops may take to say so, and then to hang up. Docker
 /// kills a container that takes 10 seconds.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(7);
@@ -91,6 +96,9 @@ const MAX_HANDSHAKES: usize = 200;
 /// Close code for a host that is not in the members file.
 const NOT_A_MEMBER: u32 = 1;
 
+/// The verdicts on hosts that are worth calling, the likeliest first.
+const SEEMS_UP: [Liveness; 2] = [Liveness::Alive, Liveness::Unknown];
+
 struct Daemon {
     /// Held for the whole of each announcement, so that the last one saved is
     /// the newest. It has its own lock so that a slow disk delays nothing else.
@@ -103,6 +111,9 @@ struct Daemon {
     heart: Mutex<Heart>,
     checks: Semaphore,
     sync_every: Interval,
+    /// How many more syncs this host may start to see whether it missed news.
+    /// None are needed once a peer holds the same records.
+    settling: AtomicU32,
     /// Hosts that another member lists and this one does not, once logged.
     strangers: Mutex<BTreeSet<HostId>>,
 }
@@ -173,6 +184,7 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
         heart: Mutex::new(heart),
         checks: Semaphore::new(MAX_CHECKS),
         sync_every,
+        settling: AtomicU32::new(0),
         strangers: Mutex::default(),
     });
     let mut tasks: JoinSet<()> = daemon
@@ -181,6 +193,7 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
         .collect();
     tasks.spawn(daemon.clone().keep_time());
     tasks.spawn(daemon.clone().follow_news());
+    tasks.spawn(daemon.clone().settle());
     let result = tokio::select! {
         () = daemon.serve_members() => Err(anyhow!("the network endpoint stopped")),
         never = daemon.serve_local(socket) => never,
@@ -335,9 +348,7 @@ impl Daemon {
         let mut rounds = interval(NEWS_INTERVAL);
         rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut seen = BTreeMap::new();
-        let mut has_caught_up = false;
         let mut news = BTreeSet::new();
-        let up = [Liveness::Alive, Liveness::Unknown];
 
         loop {
             rounds.tick().await;
@@ -347,24 +358,47 @@ impl Daemon {
                 self.beat();
             }
 
-            if !has_caught_up {
-                has_caught_up = reached_any(self.sync_with_some(&up, &Topic::Everything)).await;
-                // The others know all that this brought in. Until it succeeds,
-                // it is also how they learn of this host.
-                news = lock(&self.registry).take_news();
-                news.retain(|id| *id == self.id());
+            let mut fresh = lock(&self.registry).take_news();
+
+            if !fresh.is_empty() {
+                self.settling.store(MAX_SETTLING_SYNCS, Ordering::Relaxed);
+                news.append(&mut fresh);
+            }
+
+            if !news.is_empty() && reached_any(self.tell_some(&SEEMS_UP, &news)).await {
+                news.clear();
+            }
+        }
+    }
+
+    /// After news, looks for a peer that holds the same records. Being told by
+    /// others leaves out a host or two, and when much happens at once, many
+    /// hosts miss some of it. A host that starts catches up in the same way,
+    /// because its own session is news.
+    async fn settle(self: Arc<Self>) {
+        let mut rounds = interval(NEWS_INTERVAL);
+        rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            rounds.tick().await;
+            let left = self.settling.load(Ordering::Relaxed);
+
+            if left == 0 {
                 continue;
             }
 
-            news.append(&mut lock(&self.registry).take_news());
-
-            if !news.is_empty() {
-                let topic = Topic::News(Arc::new(news.clone()));
-
-                if reached_any(self.sync_with_some(&up, &topic)).await {
-                    news.clear();
+            // If no peer seems to be up, the regular syncs must do.
+            let is_settled = match self.some_peers(&SEEMS_UP).first() {
+                Some(peer) => {
+                    matches!(self.sync(peer, &Topic::Everything).await, Ok(Synced::Alike))
                 }
-            }
+                None => true,
+            };
+            let next = if is_settled { 0 } else { left - 1 };
+            // This fails if there was more news meanwhile, which starts over.
+            let _updated =
+                self.settling
+                    .compare_exchange(left, next, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -394,10 +428,9 @@ impl Daemon {
         }
     }
 
-    /// Starts syncs with a few random peers at once, out of those with one of
-    /// the verdicts in `preferred`, and in that order. Each returns whether it
-    /// succeeded.
-    fn sync_with_some(self: &Arc<Self>, preferred: &[Liveness], topic: &Topic) -> JoinSet<bool> {
+    /// Returns a few random peers, out of those with one of the verdicts in
+    /// `preferred`, and in that order.
+    fn some_peers(&self, preferred: &[Liveness]) -> Vec<Member> {
         let mut peers: Vec<_> = lock(&self.registry)
             .iter()
             .filter(|(id, _)| **id != self.id())
@@ -408,11 +441,22 @@ impl Daemon {
             .collect();
         peers.shuffle(&mut rand::rng());
         peers.sort_by_key(|(rank, _)| *rank);
+        peers.truncate(FANOUT);
+        peers.into_iter().map(|(_, peer)| peer).collect()
+    }
 
-        peers
+    /// Starts to tell a few peers at once what this host knows of `news`. Each
+    /// call returns whether it succeeded.
+    fn tell_some(
+        self: &Arc<Self>,
+        preferred: &[Liveness],
+        news: &BTreeSet<HostId>,
+    ) -> JoinSet<bool> {
+        let topic = Topic::News(Arc::new(news.clone()));
+
+        self.some_peers(preferred)
             .into_iter()
-            .take(FANOUT)
-            .map(|(_, peer)| {
+            .map(|peer| {
                 let (daemon, topic) = (self.clone(), topic.clone());
                 async move { daemon.sync(&peer, &topic).await.is_ok() }
             })
@@ -425,8 +469,7 @@ impl Daemon {
         // A host that finds all others silent may itself be the one that was
         // cut off, and be back by now.
         let preferred = [Liveness::Alive, Liveness::Unknown, Liveness::Silent];
-        let farewell = Topic::News(Arc::new(BTreeSet::from([self.id()])));
-        let mut syncs = self.sync_with_some(&preferred, &farewell);
+        let mut syncs = self.tell_some(&preferred, &BTreeSet::from([self.id()]));
         let mut told = syncs.is_empty();
         let finish = async {
             while let Some(synced) = syncs.join_next().await {
@@ -457,7 +500,7 @@ impl Daemon {
 
             // Only changes are logged, so a host that stays down costs a line.
             match &result {
-                Ok(()) if failing => log(format_args!("syncing with {} again", peer.id)),
+                Ok(_) if failing => log(format_args!("syncing with {} again", peer.id)),
                 Err(e) if !failing => log(format_args!("no sync with {}: {e:#}", peer.id)),
                 _ => {}
             }
@@ -466,39 +509,43 @@ impl Daemon {
         }
     }
 
-    async fn sync(&self, member: &Member, topic: &Topic) -> Result<()> {
+    async fn sync(&self, member: &Member, topic: &Topic) -> Result<Synced> {
         let (registry, id) = (&self.registry, &member.id);
         let (alpn, what) = match topic {
             Topic::Everything => (sync::ALPN, "syncing"),
             Topic::News(_) => (sync::NEWS_ALPN, "telling news"),
         };
         let (connection, mut send, mut receive) = self.dial(member, alpn).await?;
-        in_time(what, EXCHANGE_TIMEOUT, async {
-            let strangers = match topic {
+        let synced = in_time(what, EXCHANGE_TIMEOUT, async {
+            let synced = match topic {
                 Topic::Everything => exchange(registry, id, &mut send, &mut receive).await?,
                 Topic::News(about) => {
                     tell_news(registry, id, about, &mut send, &mut receive).await?
                 }
             };
-            self.report(strangers, id);
+            self.report(&synced, id);
             // The other end finishes its stream only after it has everything,
             // so hanging up before then could discard records still in flight.
             receive.read_to_end(0).await?;
-            Ok(())
+            Ok(synced)
         })
         .await?;
         connection.close(0u32.into(), b"done");
-        Ok(())
+        Ok(synced)
     }
 
     /// Logs each host that `peer` lists as a member and this host does not. The
     /// same ones come up at every sync, so each costs one line.
-    fn report(&self, strangers: BTreeSet<HostId>, peer: &HostId) {
+    fn report(&self, synced: &Synced, peer: &HostId) {
+        let Synced::Traded { strangers } = synced else {
+            return;
+        };
+
         let mut reported = lock(&self.strangers);
 
         for stranger in strangers {
             // No honest peer lists more hosts than a band can have.
-            if reported.len() < sync::MAX_MEMBERS && reported.insert(stranger) {
+            if reported.len() < sync::MAX_MEMBERS && reported.insert(*stranger) {
                 log(format_args!(
                     "{peer} lists {stranger} as a member, and this host's \
                      members file does not. This host ignores its records \
@@ -610,12 +657,10 @@ impl Daemon {
 
             match connection.alpn() {
                 sync::ALPN => {
-                    let strangers = exchange(registry, id, &mut send, &mut receive).await?;
-                    self.report(strangers, id);
+                    self.report(&exchange(registry, id, &mut send, &mut receive).await?, id);
                 }
                 sync::NEWS_ALPN => {
-                    let strangers = hear_news(registry, id, &mut send, &mut receive).await?;
-                    self.report(strangers, id);
+                    self.report(&hear_news(registry, id, &mut send, &mut receive).await?, id);
                 }
                 // The endpoint accepts no other.
                 _ => pong(&mut send, &mut receive).await?,

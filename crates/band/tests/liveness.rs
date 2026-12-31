@@ -282,15 +282,11 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     let dir = TempDir::new().unwrap();
     let [teller, busy]: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &[&teller, &busy]);
-    // The first call of each kind fails, and so does each piece of news until
-    // the busy host is ready for it.
-    let ready = Arc::new(AtomicBool::new(false));
-    let is_ready = ready.clone();
-    let answers = move |call, nth| match call {
-        Call::Sync => nth > 0,
-        Call::News => is_ready.load(Ordering::Relaxed),
-        Call::Ping => true,
-    };
+    let is_busy = Arc::new(AtomicBool::new(false));
+    let rejects = is_busy.clone();
+    // The first call of each kind fails too.
+    let answers =
+        move |call, nth| call == Call::Ping || nth > 0 && !rejects.load(Ordering::Relaxed);
     let peer = StandIn::start(&busy, &teller, answers).await;
     let _teller = Running::start(&mut teller.daemon_every(NEVER, &members));
 
@@ -298,23 +294,61 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     eventually("the host makes itself known", || {
         (peer.verdict_on(&id) == Liveness::Alive).then_some(())
     });
+    // It has now told the other everything, and seen that nothing is missing.
+    let quiet_for = |time| {
+        let calls = || [Call::Sync, Call::News].map(|call| peer.count(call));
+        let before = calls();
+        thread::sleep(time);
+        calls() == before
+    };
+    eventually("it leaves the other alone", || {
+        quiet_for(Duration::from_secs(3)).then_some(())
+    });
+    is_busy.store(true, Ordering::Relaxed);
     teller.announce("hear, hear");
     let tried = peer.count(Call::News);
     eventually("it tries more than once", || {
         (peer.count(Call::News) > tried + 1).then_some(())
     });
-    ready.store(true, Ordering::Relaxed);
+    is_busy.store(false, Ordering::Relaxed);
     eventually("the news arrives", || {
         let registry = lock(&peer.registry);
         registry.announcement(&id).map(|_| ())
     });
-    let told = peer.count(Call::News);
-    thread::sleep(Duration::from_secs(5));
-    // One more may have been on its way.
-    let since = peer.count(Call::News) - told;
-    assert!(since <= 1, "told {since} times more");
-    // The first one failed, and the second one brought it up to date.
-    assert_eq!(peer.count(Call::Sync), 2);
+    eventually("it leaves the other alone again", || {
+        quiet_for(Duration::from_secs(3)).then_some(())
+    });
+    assert!(peer.count(Call::News) < 40 && peer.count(Call::Sync) < 40);
+}
+
+/// Each piece of news misses a host now and then. With so many at once, that
+/// would leave someone without a record if nobody looked for what it missed.
+#[test]
+fn a_band_that_restarts_all_at_once_needs_no_regular_sync() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 30] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let start = || {
+        thread::scope(|scope| {
+            let starting = hosts.each_ref().map(|host| {
+                scope.spawn(|| Running::start(&mut host.daemon_every(NEVER, &members)))
+            });
+
+            starting.map(|host| host.join().unwrap())
+        })
+    };
+
+    let running = start();
+    hosts.iter().for_each(|host| drop(host.announce("hello")));
+    drop(running);
+    let _running = start();
+
+    for host in &hosts {
+        eventually("the host knows every record", || {
+            let known = common::stdout(&host.ask("members", &[]));
+            (known.matches(" hello\n").count() == hosts.len()).then_some(())
+        });
+    }
 }
 
 /// However large the band, a host starts one sync in each interval.

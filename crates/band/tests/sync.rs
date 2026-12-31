@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Result;
-use band::sync::{ALPN, NEWS_ALPN, exchange, hear_news, lock, tell_news};
+use band::sync::{ALPN, NEWS_ALPN, Synced, exchange, hear_news, lock, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -137,12 +137,7 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 
 /// Syncs the first two hosts over a pipe that holds `width` bytes. The first
 /// reads only `cut` bytes before the connection breaks.
-fn sync(
-    a: &Mutex<Registry>,
-    b: &Mutex<Registry>,
-    width: usize,
-    cut: u64,
-) -> [Result<BTreeSet<HostId>>; 2] {
+fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Result<Synced>; 2] {
     run(async {
         let (near, far) = duplex(width);
         // Each future owns its end, so that when one gives up the other sees
@@ -166,7 +161,7 @@ fn news(
     listener: &Mutex<Registry>,
     authors: &BTreeSet<HostId>,
     width: usize,
-) -> [Result<BTreeSet<HostId>>; 2] {
+) -> [Result<Synced>; 2] {
     run(async {
         let (near, far) = duplex(width);
         let tells = async move {
@@ -231,7 +226,7 @@ proptest! {
         let enough = (4 + 32 + 2 * counts(&a).len()) + (4 + 32 * missing);
         let (a, b) = (Mutex::new(a), Mutex::new(b));
         for result in sync(&a, &b, width, enough as u64) {
-            prop_assert!(result.is_ok(), "{result:?}");
+            prop_assert!(matches!(result, Ok(Synced::Alike)), "{result:?}");
         }
         prop_assert_eq!(lock(&a).digest(), expected.clone());
         prop_assert_eq!(lock(&b).digest(), expected);
@@ -489,12 +484,12 @@ fn a_host_learns_whom_only_the_other_lists_as_a_member() {
         lock(&theirs).merge(announce(key, 1, b"up"), ANY_TIME);
     }
 
-    let [here, there] = sync(&ours, &theirs, 1 << 16, u64::MAX);
-    assert_eq!(
-        here.unwrap(),
-        KEYS[2..].iter().map(|key| key.id()).collect()
-    );
-    assert!(there.unwrap().is_empty());
+    let strangers = sync(&ours, &theirs, 1 << 16, u64::MAX).map(|result| match result.unwrap() {
+        Synced::Traded { strangers } => strangers,
+        Synced::Alike => panic!("they do not hold the same records"),
+    });
+    let unknown_here = KEYS[2..].iter().map(|key| key.id()).collect();
+    assert_eq!(strangers, [unknown_here, BTreeSet::new()]);
 }
 
 #[test]
