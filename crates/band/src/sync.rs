@@ -5,7 +5,7 @@
 //! host's latest heartbeat. Every message is a frame: a 4-byte big-endian
 //! length, then that many bytes. An empty frame ends the records.
 //!
-//! Version 1 promises records in the formats that `band_core` knows. A new
+//! Version 2 promises records in the formats that `band_core` knows. A new
 //! format needs a new version, so that hosts which cannot read it are never
 //! sent it.
 
@@ -25,7 +25,7 @@ use tokio::{
 };
 
 /// Names this protocol and its version when a connection opens.
-pub const ALPN: &[u8] = b"band/sync/1";
+pub const ALPN: &[u8] = b"band/sync/2";
 
 /// The largest band that may sync. Every sync carries a digest of the whole
 /// band each way, so a larger one needs another way to compare.

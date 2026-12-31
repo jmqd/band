@@ -340,5 +340,5 @@ fn a_frame_that_claims_to_be_huge_is_refused_unread() {
 /// Daemons that speak this version must keep answering each other.
 #[test]
 fn syncs_keep_their_name() {
-    assert_eq!(ALPN, b"band/sync/1");
+    assert_eq!(ALPN, b"band/sync/2");
 }

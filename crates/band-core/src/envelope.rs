@@ -5,7 +5,7 @@
 //!
 //! | bytes  | field                                          |
 //! |--------|------------------------------------------------|
-//! | 24, 25 | [`Kind::format`]: kind, version and algorithm  |
+//! | 30, 25 | [`Kind::format`]: kind, version and algorithm  |
 //! | 2592   | the author's public key                        |
 //! | 8      | timestamp, big-endian                          |
 //! | any    | content, which depends on the kind             |
@@ -58,12 +58,13 @@ impl Kind {
     }
 
     /// Opens every record of this kind. It keeps a record's signature from
-    /// passing as one over anything else, and it names the algorithm. Another
-    /// format also needs a new sync protocol version, because `band/sync/1`
-    /// promises these.
+    /// passing as one over anything else, and it names the algorithm. The kind
+    /// fixes that, so nobody can pass off a weaker signature. Another format
+    /// also needs a new sync protocol version, because `band/sync/2` promises
+    /// these.
     const fn format(self) -> &'static [u8] {
         match self {
-            Self::Announcement => b"band/record/0 ML-DSA-87\n",
+            Self::Announcement => b"band/announcement/0 ML-DSA-87\n",
             Self::Session => b"band/session/0 ML-DSA-87\n",
         }
     }
@@ -197,12 +198,12 @@ mod proofs {
     use super::*;
 
     /// Longer than any record, whose content is at most 1024 bytes.
-    const LONGEST: usize = Kind::Session.record_len(1025);
+    const LONGEST: usize = Kind::Announcement.record_len(1025);
 
     /// No bytes make the parser panic, and every field it returns is where the
     /// format says, so nothing in a record goes unread.
     #[kani::proof]
-    #[kani::unwind(27)]
+    #[kani::unwind(32)]
     fn a_record_splits_into_exactly_its_fields() {
         let bytes: [u8; LONGEST] = kani::any();
         let len: usize = kani::any_where(|len| *len <= bytes.len());

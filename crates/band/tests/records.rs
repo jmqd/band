@@ -1,7 +1,7 @@
 mod common;
 
 use std::{
-    fs,
+    fs::{self, File},
     io::{Read, Write},
     os::unix::net::UnixStream,
     process::{Command, Stdio},
@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use band_core::{clock::WallTime, identity::WorkingKey, payload::Payload, registry::Registry};
 use common::{Host, Running, eventually, hosts, members, stderr, stdout};
 use tempfile::TempDir;
 
@@ -115,13 +116,13 @@ fn a_host_restored_from_an_old_backup_still_agrees_with_the_band() {
     let _witness = hosts[1].run(&members);
     let running = hosts[0].run(&members);
     hosts[0].announce("one");
-    let backup = fs::read(hosts[0].home.join("record")).unwrap();
+    let backup = fs::read(hosts[0].home.join("announcement")).unwrap();
     hosts[0].announce("two");
     hosts[0].announce("three");
     hosts[1].eventually_knows(&hosts[0], "three");
     drop(running);
 
-    fs::write(hosts[0].home.join("record"), backup).unwrap();
+    fs::write(hosts[0].home.join("announcement"), backup).unwrap();
     let _running = hosts[0].run(&members);
     hosts[0].eventually_knows(&hosts[0], "three");
     hosts[0].announce("four");
@@ -142,7 +143,7 @@ fn a_host_that_forgot_its_record_can_announce_before_it_catches_up() {
     witness.eventually_knows(restored, "two");
     drop(running);
 
-    fs::remove_file(restored.home.join("record")).unwrap();
+    fs::remove_file(restored.home.join("announcement")).unwrap();
     // Nobody can tell it what it has forgotten.
     let running = restored.run(&alone);
     assert_eq!(restored.record_of(restored), "-");
@@ -151,6 +152,44 @@ fn a_host_that_forgot_its_record_can_announce_before_it_catches_up() {
 
     let _running = restored.run(&both);
     witness.eventually_knows(restored, "three");
+}
+
+/// The clock was once in 2099, and has been set right since.
+#[test]
+fn a_host_whose_announcements_are_dated_ahead_of_its_clock_says_so() {
+    let dir = TempDir::new().unwrap();
+    let hosts: [Host; 2] = hosts(&dir);
+    let members = members(&dir, "members", &hosts.each_ref());
+    let [ahead, normal] = &hosts;
+
+    let seed = fs::read(ahead.home.join("ml-dsa-87.key")).unwrap();
+    let key = WorkingKey::from_seed(&seed.try_into().unwrap());
+    let in_2099 = WallTime::from_millis(4_070_908_800_000);
+    let payload = Payload::new("from the future").unwrap();
+    let saved = Registry::new([key.id()]).next_announcement(&key, in_2099, payload);
+    fs::write(ahead.home.join("announcement"), saved.as_bytes()).unwrap();
+
+    let logs = [0, 1].map(|n| dir.path().join(format!("log-{n}")));
+    let _running: Vec<_> = hosts
+        .iter()
+        .zip(&logs)
+        .map(|(host, log)| Running::start(host.daemon(&members).stderr(File::create(log).unwrap())))
+        .collect();
+    let warnings = |log| {
+        let log = fs::read_to_string(log).unwrap();
+        log.matches("ahead of its clock").count()
+    };
+
+    normal.announce("on time");
+    eventually("it says so at the start", || {
+        (warnings(&logs[0]) == 1).then_some(())
+    });
+    assert_eq!(ahead.announce("in order"), "2099-01-01T00:00:00.001Z");
+    eventually("it says so again", || {
+        (warnings(&logs[0]) == 2).then_some(())
+    });
+    normal.eventually_knows(ahead, "in order");
+    assert_eq!(warnings(&logs[1]), 0);
 }
 
 #[test]
@@ -184,7 +223,7 @@ fn a_daemon_refuses_a_record_that_it_cannot_trust_or_read() {
         drop(running);
     }
 
-    let [mine, theirs] = hosts.each_ref().map(|host| host.home.join("record"));
+    let [mine, theirs] = hosts.each_ref().map(|host| host.home.join("announcement"));
 
     let mut damaged = fs::read(&mine).unwrap();
     damaged[2700] ^= 1;
@@ -195,7 +234,7 @@ fn a_daemon_refuses_a_record_that_it_cannot_trust_or_read() {
     hosts[0].fails_to_run(&members, "another host");
 
     // Whatever cannot be read may be a record, so it must not count as none.
-    let unreadable = hosts[1].home.join("record");
+    let unreadable = hosts[1].home.join("announcement");
     fs::remove_file(&unreadable).unwrap();
     fs::create_dir(&unreadable).unwrap();
     hosts[1].fails_to_run(&members, "cannot read");
@@ -244,7 +283,7 @@ fn a_stalled_disk_holds_up_nothing_but_announcing() {
     let _other = hosts[1].run(&members);
 
     // Opening a pipe that nobody reads waits forever, as a dead disk can.
-    let draft = hosts[0].home.join("record.new");
+    let draft = hosts[0].home.join("announcement.new");
     let made = Command::new("mkfifo").arg(&draft).status().unwrap();
     assert!(made.success());
     // One of these waits for the disk, and the other is turned away.

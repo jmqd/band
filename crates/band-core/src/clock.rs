@@ -34,18 +34,28 @@ impl WallTime {
 
     /// How long ago `earlier` was, or no time at all if the clock has since
     /// gone back past it.
-    pub const fn since(self, earlier: Self) -> Age {
-        Age(Duration::from_millis(self.0.saturating_sub(earlier.0)))
+    pub const fn since(self, earlier: Self) -> Span {
+        Span::between(earlier.0, self.0)
     }
 }
 
-/// How long ago something was, by one host's clock. It is wrong if that clock
-/// was set in between.
+/// How far apart two readings of one host's clock are. It is not the time that
+/// went by if that clock was set in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Age(Duration);
+pub struct Span(Duration);
+
+impl Span {
+    const fn between(earlier: u64, later: u64) -> Self {
+        Self(Duration::from_millis(later.saturating_sub(earlier)))
+    }
+
+    pub const fn duration(self) -> Duration {
+        self.0
+    }
+}
 
 /// Prints the largest whole unit alone, as in `45s`, `4m`, `3h` or `2d`.
-impl fmt::Display for Age {
+impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MINUTE: u64 = 60;
         const HOUR: u64 = 60 * MINUTE;
@@ -86,6 +96,13 @@ impl Timestamp {
         let now = Self(now.0);
         // Only a host that signed the greatest number there is stops here.
         last.map_or(now, |last| now.max(Self(last.0.saturating_add(1))))
+    }
+
+    /// How far this is ahead of a clock that reads `now`, or no time at all if
+    /// it is not. A host whose own timestamps are far ahead has a clock that is
+    /// behind, or that was once ahead.
+    pub const fn ahead_of(self, now: WallTime) -> Span {
+        Span::between(now.0, self.0)
     }
 
     /// Every number is a timestamp, since a host may sign any.

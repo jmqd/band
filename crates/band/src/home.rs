@@ -123,8 +123,8 @@ impl Home {
         self.0.join("ed25519.key")
     }
 
-    fn record_path(&self) -> PathBuf {
-        self.0.join("record")
+    fn announcement_path(&self) -> PathBuf {
+        self.0.join("announcement")
     }
 
     fn socket_path(&self) -> PathBuf {
@@ -142,7 +142,7 @@ pub struct LockedHome {
 impl LockedHome {
     /// Returns this host's last announcement, if it ever made one.
     pub fn announcement(&self) -> Result<Option<Announcement>> {
-        let path = self.home.record_path();
+        let path = self.home.announcement_path();
 
         match fs::read(&path) {
             Ok(bytes) => Announcement::decode(bytes)
@@ -155,7 +155,7 @@ impl LockedHome {
 
     /// Replaces this host's last announcement for good.
     pub fn save(&self, announcement: &Announcement) -> Result<()> {
-        self.write(&self.home.record_path(), announcement.as_bytes())
+        self.write(&self.home.announcement_path(), announcement.as_bytes())
     }
 
     /// Writes a private file whole. After a crash the file is as it was before

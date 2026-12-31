@@ -84,7 +84,12 @@ fn sign_anything(format: &str, content: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_genuine_signature_does_not_excuse_what_it_signs() {
-    let announce = |len| Record::decode(sign_anything("band/record/0 ML-DSA-87\n", &vec![0; len]));
+    let announce = |len| {
+        Record::decode(sign_anything(
+            "band/announcement/0 ML-DSA-87\n",
+            &vec![0; len],
+        ))
+    };
     let longest = announce(Payload::MAX_LEN).unwrap();
     assert_eq!(longest.as_bytes().len(), Record::MAX_LEN);
     let too_long = announce(Payload::MAX_LEN + 1).unwrap_err();
@@ -116,8 +121,8 @@ fn a_session_is_no_announcement() {
 
 #[test]
 fn a_record_in_an_unknown_format_is_told_apart_from_a_forged_one() {
-    let mut bytes = sign_anything("band/record/0 ML-DSA-87\n", b"up");
-    bytes[12] += 1;
+    let mut bytes = sign_anything("band/announcement/0 ML-DSA-87\n", b"up");
+    bytes[18] += 1;
     let refused = Record::decode(bytes).unwrap_err();
     assert_eq!(refused, RecordError::Envelope(EnvelopeError::Format));
 }

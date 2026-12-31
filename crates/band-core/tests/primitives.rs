@@ -33,7 +33,7 @@ fn at(now: u64) -> Timestamp {
 }
 
 #[test]
-fn an_age_prints_its_largest_whole_unit() {
+fn a_span_prints_its_largest_whole_unit() {
     let then = WallTime::from_millis(5);
 
     for (millis, printed) in [
@@ -50,6 +50,17 @@ fn an_age_prints_its_largest_whole_unit() {
         assert_eq!(now.since(then).to_string(), printed);
         assert_eq!(then.since(now).to_string(), "0s", "the clock went back");
     }
+}
+
+#[test]
+fn a_timestamp_tells_how_far_ahead_of_a_clock_it_is() {
+    let now = WallTime::from_millis(30_000);
+    assert_eq!(
+        at(150_000).ahead_of(now).duration(),
+        Duration::from_secs(120)
+    );
+    assert_eq!(at(30_000).ahead_of(now).duration(), Duration::ZERO);
+    assert_eq!(at(10_000).ahead_of(now).duration(), Duration::ZERO);
 }
 
 proptest! {

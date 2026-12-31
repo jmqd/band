@@ -65,6 +65,10 @@ const NEWS_INTERVAL: Duration = Duration::from_secs(1);
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(7);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How far ahead of its clock a host's announcements may be dated before it
+/// says so. In a burst, each is dated a millisecond after the last.
+const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
+
 /// How many quiet hosts to dial at the same moment. If many go quiet at once,
 /// dialing them all would make each too slow to answer in time.
 const MAX_CHECKS: usize = 32;
@@ -115,9 +119,10 @@ pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<(
     if let Some(announcement) = home.announcement()? {
         ensure!(
             announcement.author() == id,
-            "the record saved here belongs to another host, {}",
+            "the announcement saved here belongs to another host, {}",
             announcement.author()
         );
+        warn_if_ahead(announcement.time());
         registry.merge(announcement, now());
     }
 
@@ -230,6 +235,7 @@ impl Daemon {
             lock(&self.registry).merge(announcement, now()),
             "the band had a later announcement of this host than its own disk; announce again"
         );
+        warn_if_ahead(time);
 
         Ok(time)
     }
@@ -659,6 +665,20 @@ impl Daemon {
         let tally = format!("{answered} of {members} members answered");
         ensure!(answered == members, "{tally}");
         Ok(tally)
+    }
+}
+
+/// Says so if this host's last announcement, dated `time`, is well ahead of its
+/// clock. The band keeps the right one all the same, but shows a wrong date.
+fn warn_if_ahead(time: Timestamp) {
+    let ahead = time.ahead_of(now());
+
+    if ahead.duration() > CLOCK_TOLERANCE {
+        log(format_args!(
+            "this host's last announcement is dated {time}, {ahead} ahead of \
+             its clock. The clock is behind now, or was ahead before. Until it \
+             passes that date, new announcements are dated just after the last"
+        ));
     }
 }
 

@@ -16,7 +16,7 @@ use band_core::{
 };
 
 /// Signed once and kept, because signing again gives other bytes.
-const RECORD: &[u8] = include_bytes!("record-0.bin");
+const ANNOUNCEMENT: &[u8] = include_bytes!("announcement-0.bin");
 /// Opened by the same host with the secret `[9; 32]`, to beat every 30 s.
 const SESSION: &[u8] = include_bytes!("session-0.bin");
 const AUTHOR: &str = "22f82df09f1c26792f2da878c71a859147393f355020d6c8ae280209725c066a";
@@ -29,7 +29,7 @@ fn a_seed_keeps_its_host_id() {
 
 #[test]
 fn an_announcement_in_format_0_can_still_be_read() {
-    let announcement = Announcement::decode(RECORD).unwrap();
+    let announcement = Announcement::decode(ANNOUNCEMENT).unwrap();
     assert_eq!(announcement.author().to_string(), AUTHOR);
     // No date is that far off, so it prints as a number.
     assert_eq!(announcement.time().to_string(), TIME.to_string());
@@ -60,7 +60,7 @@ fn a_session_in_format_0_can_still_be_read() {
 
 #[test]
 fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
-    let announcement = Announcement::decode(RECORD).unwrap();
+    let announcement = Announcement::decode(ANNOUNCEMENT).unwrap();
     let session = Record::decode(SESSION).unwrap();
     let author = announcement.author();
     let sha256_of_up = "75a288c0d6898c5f7b054590845978a82a3ad79fcce3d43ff68a7501e5a91ee9";

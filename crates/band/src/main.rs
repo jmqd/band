@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Args)]
 struct HomeArg {
-    /// Directory that holds this host's keys, record and local socket.
+    /// Directory that holds this host's keys, announcement and local socket.
     #[arg(long)]
     home: PathBuf,
 }

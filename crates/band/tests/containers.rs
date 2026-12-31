@@ -388,7 +388,7 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
     };
 
     restored.announce("old");
-    restored.sh("cp /home/band/record /backup");
+    restored.sh("cp /home/band/announcement /backup");
     restored.announce("new");
     first.eventually_knows(restored, "new");
     second.eventually_knows(restored, "new");
@@ -397,7 +397,7 @@ fn a_host_restored_from_a_backup_returns_without_undoing_what_it_announced() {
         host.cut(restored);
     }
 
-    restored.sh("cp /backup /home/band/record");
+    restored.sh("cp /backup /home/band/announcement");
 
     for _ in 0..4 {
         restored.kill();
@@ -534,7 +534,7 @@ impl Machine {
 
     fn assert_saved(&self, payload: &str) {
         self.sh(&format!(
-            "grep --quiet --text '{payload}' /disk/band/record"
+            "grep --quiet --text '{payload}' /disk/band/announcement"
         ));
     }
 }
@@ -585,14 +585,14 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
 
     for payload in ["older", "newer"] {
         machine.sh(&format!(
-            "band announce --home /disk/band {payload}; cp /disk/band/record /{payload}"
+            "band announce --home /disk/band {payload}; cp /disk/band/announcement /{payload}"
         ));
     }
 
     machine.cut_power();
-    put("record", "/older");
+    put("announcement", "/older");
     machine.sh("sync /disk/band");
-    put("record", "/newer");
+    put("announcement", "/newer");
     machine.boot();
     machine.sh("band members --home /disk/band | grep --quiet newer");
     machine.cut_power();
