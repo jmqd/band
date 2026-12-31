@@ -6,10 +6,10 @@
 //! | bytes  | field                                          |
 //! |--------|------------------------------------------------|
 //! | 30, 25 | [`Kind::format`]: kind, version and algorithm  |
-//! | 2592   | the author's public key                        |
+//! | 2592   | the author's public key, for ML-DSA-87         |
 //! | 8      | timestamp, big-endian                          |
 //! | any    | content, which depends on the kind             |
-//! | 4627   | signature                                      |
+//! | 4627   | signature, for ML-DSA-87                       |
 //!
 //! The format fixes the length of every field but the content, so the total
 //! length fixes that too, and a record has exactly one encoding.
@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::{
     clock::Timestamp,
-    identity::{HostId, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN, WorkingKey},
+    identity::{Algorithm, HostId, PublicKey, WorkingKey},
     version::Version,
 };
 
@@ -57,24 +57,30 @@ impl Kind {
         std::iter::successors(Some(Self::FIRST), |kind| kind.next())
     }
 
-    /// Opens every record of this kind. It keeps a record's signature from
-    /// passing as one over anything else, and it names the algorithm. The kind
-    /// fixes that, so nobody can pass off a weaker signature. Another format
-    /// also needs a new sync protocol version, because `band/sync/2` promises
-    /// these.
-    const fn format(self) -> &'static [u8] {
+    /// How every record of this kind is signed.
+    const fn algorithm(self) -> Algorithm {
         match self {
-            Self::Announcement => b"band/announcement/0 ML-DSA-87\n",
-            Self::Session => b"band/session/0 ML-DSA-87\n",
+            Self::Announcement | Self::Session => Algorithm::MlDsa87,
+        }
+    }
+
+    /// Opens every record of this kind. It keeps a record's signature from
+    /// passing as one over anything else, and it names the algorithm. Another
+    /// format also needs a new sync protocol version, because `band/sync/2`
+    /// promises these.
+    const fn format(self) -> &'static [u8] {
+        match (self, self.algorithm()) {
+            (Self::Announcement, Algorithm::MlDsa87) => b"band/announcement/0 ML-DSA-87\n",
+            (Self::Session, Algorithm::MlDsa87) => b"band/session/0 ML-DSA-87\n",
         }
     }
 
     const fn content_start(self) -> usize {
-        self.format().len() + PUBLIC_KEY_LEN + Timestamp::LEN
+        self.format().len() + self.algorithm().public_key_len() + Timestamp::LEN
     }
 
     pub(crate) const fn record_len(self, content_len: usize) -> usize {
-        self.content_start() + content_len + SIGNATURE_LEN
+        self.content_start() + content_len + self.algorithm().signature_len()
     }
 }
 
@@ -85,7 +91,7 @@ struct Fields<'a> {
     public_key: PublicKey<'a>,
     time: Timestamp,
     content: &'a [u8],
-    signature: &'a [u8; SIGNATURE_LEN],
+    signature: &'a [u8],
 }
 
 impl<'a> Fields<'a> {
@@ -94,14 +100,24 @@ impl<'a> Fields<'a> {
         let (kind, rest) = Kind::all()
             .find_map(|kind| Some((kind, bytes.strip_prefix(kind.format())?)))
             .ok_or(Format)?;
-        let (public_key, rest) = rest.split_first_chunk().ok_or(Length)?;
+        let algorithm = kind.algorithm();
+        let (public_key, rest) = rest
+            .split_at_checked(algorithm.public_key_len())
+            .ok_or(Length)?;
         let (time, rest) = rest.split_first_chunk().ok_or(Length)?;
-        let (content, signature) = rest.split_last_chunk().ok_or(Length)?;
+        let content_len = rest
+            .len()
+            .checked_sub(algorithm.signature_len())
+            .ok_or(Length)?;
+        let (content, signature) = rest.split_at(content_len);
 
         Ok(Self {
             kind,
-            signed: &bytes[..bytes.len() - SIGNATURE_LEN],
-            public_key: PublicKey(public_key),
+            signed: &bytes[..bytes.len() - signature.len()],
+            public_key: PublicKey {
+                algorithm,
+                bytes: public_key,
+            },
             time: Timestamp::from_bytes(*time),
             content,
             signature,
@@ -165,11 +181,10 @@ impl Envelope {
     pub(crate) fn seal(key: &WorkingKey, kind: Kind, time: Timestamp, content: &[u8]) -> Self {
         let mut bytes = Vec::with_capacity(kind.record_len(content.len()));
         bytes.extend_from_slice(kind.format());
-        bytes.extend_from_slice(key.public().0);
+        bytes.extend_from_slice(key.public(kind.algorithm()).bytes);
         bytes.extend_from_slice(&time.to_bytes());
         bytes.extend_from_slice(content);
-        let signature = key.sign(&bytes);
-        bytes.extend_from_slice(&signature);
+        key.sign(kind.algorithm(), &mut bytes);
 
         Self {
             author: key.id(),
@@ -212,19 +227,24 @@ mod proofs {
         match Fields::split(bytes) {
             Ok(fields) => {
                 let format = fields.kind.format();
+                let algorithm = fields.kind.algorithm();
                 let start = fields.kind.content_start();
                 let end = start + fields.content.len();
                 assert!(bytes.starts_with(format));
                 assert_eq!(len, fields.kind.record_len(fields.content.len()));
                 assert_eq!(fields.signed.len(), end);
                 assert_eq!(fields.signed.as_ptr(), bytes.as_ptr());
-                assert_eq!(fields.public_key.0.as_ptr(), bytes[format.len()..].as_ptr());
+                let key = fields.public_key;
+                assert_eq!(key.algorithm, algorithm);
+                assert_eq!(key.bytes.as_ptr(), bytes[format.len()..].as_ptr());
+                assert_eq!(key.bytes.len(), algorithm.public_key_len());
                 assert_eq!(
                     fields.time.to_bytes(),
-                    bytes[format.len() + PUBLIC_KEY_LEN..start]
+                    bytes[format.len() + key.bytes.len()..start]
                 );
                 assert_eq!(fields.content.as_ptr(), bytes[start..].as_ptr());
                 assert_eq!(fields.signature.as_ptr(), bytes[end..].as_ptr());
+                assert_eq!(fields.signature.len(), algorithm.signature_len());
             }
             Err(EnvelopeError::Length) => {
                 assert!(Kind::all().any(|kind| len < kind.record_len(0)));

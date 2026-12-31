@@ -56,6 +56,32 @@ impl FromStr for HostId {
     }
 }
 
+/// How something is signed. The kind of a record decides this, and never the
+/// record itself, so nobody can pass off a weaker signature.
+///
+/// To add one, add a variant. The compiler then asks how long its keys and
+/// signatures are, which key a host signs with, and which host a public key
+/// speaks for. A key that no host ID is made of must be vouched for by one that
+/// is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Algorithm {
+    MlDsa87,
+}
+
+impl Algorithm {
+    pub(crate) const fn public_key_len(self) -> usize {
+        match self {
+            Self::MlDsa87 => 2592,
+        }
+    }
+
+    pub(crate) const fn signature_len(self) -> usize {
+        match self {
+            Self::MlDsa87 => 4627,
+        }
+    }
+}
+
 /// Signs what a host says about itself.
 pub struct WorkingKey {
     pair: PqdsaKeyPair,
@@ -66,7 +92,7 @@ impl WorkingKey {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed)
             .expect("every 32-byte seed yields an ML-DSA key");
-        let id = public_key(&pair).host_id();
+        let id = ml_dsa_87(&pair).host_id();
         Self { pair, id }
     }
 
@@ -74,41 +100,54 @@ impl WorkingKey {
         self.id
     }
 
-    pub(crate) fn public(&self) -> PublicKey<'_> {
-        public_key(&self.pair)
+    /// The public half of the key that this host signs with by `algorithm`.
+    pub(crate) fn public(&self, algorithm: Algorithm) -> PublicKey<'_> {
+        match algorithm {
+            Algorithm::MlDsa87 => ml_dsa_87(&self.pair),
+        }
     }
 
-    pub(crate) fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LEN] {
-        let mut signature = [0; SIGNATURE_LEN];
-        self.pair
-            .sign(message, &mut signature)
-            .expect("the buffer fits the signature");
+    /// Signs all of `bytes`, and adds the signature to the end of them.
+    pub(crate) fn sign(&self, algorithm: Algorithm, bytes: &mut Vec<u8>) {
+        let len = bytes.len();
+        bytes.resize(len + algorithm.signature_len(), 0);
+        let (message, signature) = bytes.split_at_mut(len);
 
-        signature
+        match algorithm {
+            Algorithm::MlDsa87 => self.pair.sign(message, signature),
+        }
+        .expect("the buffer fits the signature");
     }
 }
 
-fn public_key(pair: &PqdsaKeyPair) -> PublicKey<'_> {
-    let bytes = pair.public_key().as_ref();
-    PublicKey(bytes.try_into().expect("the key length is fixed"))
+fn ml_dsa_87(pair: &PqdsaKeyPair) -> PublicKey<'_> {
+    PublicKey {
+        algorithm: Algorithm::MlDsa87,
+        bytes: pair.public_key().as_ref(),
+    }
 }
-
-pub(crate) const PUBLIC_KEY_LEN: usize = 2592;
-pub(crate) const SIGNATURE_LEN: usize = 4627;
 
 /// Claims to be a host's public working key. The signature shows whether the
 /// host agrees.
 #[derive(Clone, Copy)]
-pub(crate) struct PublicKey<'a>(pub(crate) &'a [u8; PUBLIC_KEY_LEN]);
+pub(crate) struct PublicKey<'a> {
+    pub(crate) algorithm: Algorithm,
+    pub(crate) bytes: &'a [u8],
+}
 
 impl PublicKey<'_> {
     pub(crate) fn host_id(self) -> HostId {
-        HostId(Sha256::of(&[b"band/host/0 ML-DSA-87\n", self.0]))
+        match self.algorithm {
+            Algorithm::MlDsa87 => HostId(Sha256::of(&[b"band/host/0 ML-DSA-87\n", self.bytes])),
+        }
     }
 
-    pub(crate) fn has_signed(self, message: &[u8], signature: &[u8; SIGNATURE_LEN]) -> bool {
-        UnparsedPublicKey::new(&ML_DSA_87, self.0)
-            .verify(message, signature)
-            .is_ok()
+    pub(crate) fn has_signed(self, message: &[u8], signature: &[u8]) -> bool {
+        match self.algorithm {
+            Algorithm::MlDsa87 => {
+                UnparsedPublicKey::new(&ML_DSA_87, self.bytes).verify(message, signature)
+            }
+        }
+        .is_ok()
     }
 }
