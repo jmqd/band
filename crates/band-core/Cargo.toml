@@ -3,7 +3,12 @@ name = "band-core"
 description = "Protocol core for band: state machines with no I/O"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["gossip", "distributed", "protocol", "post-quantum"]
+categories = ["network-programming"]
 
 [lints]
 workspace = true

@@ -4,15 +4,18 @@ members = ["crates/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
+# iroh needs it.
+rust-version = "1.91"
 license = "MIT"
-# repository = ""
+repository = "https://github.com/jmqd/band"
 
 [workspace.dependencies]
 # The path is for builds inside this workspace. Cargo drops it on publish,
-# so the version is what crates.io resolves.
-band-core = { path = "crates/band-core", version = "0.1.0" }
+# so the version is what crates.io resolves. It is exact, because one alpha may
+# break the next.
+band-core = { path = "crates/band-core", version = "=0.1.0-alpha.1" }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 

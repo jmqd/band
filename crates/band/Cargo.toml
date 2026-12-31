@@ -3,7 +3,14 @@ name = "band"
 description = "Self-organizing hosts over a gossip mesh, with claims in place of a control plane"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["gossip", "cluster", "distributed", "p2p", "post-quantum"]
+categories = ["command-line-utilities", "network-programming"]
+# They need the lab's files, which are outside this package.
+exclude = ["/tests"]
 
 [lints]
 workspace = true

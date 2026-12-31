@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "band"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "band-core",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "band-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
