@@ -2,12 +2,13 @@
 # Runs every check on band, or only the ones named. Changes no tracked file.
 #
 # The container tests make Docker networks and containers named band-e2e, and
-# remove them again, along with any that an interrupted run left. The image
-# and a volume with the Linux build, band-linux-target, stay. BAND_CHAOS_SEED
-# and BAND_CHAOS_STEPS repeat or lengthen the random test.
+# remove them again, along with any that an interrupted run left. The images
+# band-linux and band-e2e, and a volume with the Linux build,
+# band-linux-target, stay. BAND_CHAOS_SEED and BAND_CHAOS_STEPS repeat or
+# lengthen the random test.
 #
-# `nix develop` provides every tool but Docker, Rust and Kani. Kani comes from
-# `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
+# `nix develop` provides every tool but Docker, Nix, Rust and Kani. Kani comes
+# from `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup`.
 
 set -u
 
@@ -24,6 +25,7 @@ Usage: ${0##*/} [CHECK...]
   kani   proofs about the record and registry code
   lean   proofs about a model of a whole band
   fuzz   a hostile peer in a sync, for FUZZ_SECONDS (default $FUZZ_SECONDS)
+  lab    whole bands on a network that breaks; needs Docker and Nix
   e2e    containers on a hostile network, and power cuts; needs Docker
 
 With no CHECK, runs them all in this order. One more takes half an hour and
@@ -78,14 +80,25 @@ need_docker() {
 	docker version >/dev/null 2>&1 || err "Docker is not running"
 }
 
-# Uses the image that the Dockerfile pins to build band.
-linux() {
+# Takes options for `docker run`, then band-linux and what to run in it.
+in_linux() {
 	need_docker
-	image=$(sed -n 's/^FROM \(rust:[^ ]*\) AS build$/\1/p' e2e/Dockerfile)
-	[ -n "$image" ] || err "cannot find the Rust image in e2e/Dockerfile"
+	ensure docker build --quiet --target linux --tag band-linux \
+		--file e2e/Dockerfile . >/dev/null
 	ensure docker run --rm --init --volume "$ROOT:/src:ro" --workdir /src \
-		--volume band-linux-target:/target --env CARGO_TARGET_DIR=/target \
-		"$image" cargo test --locked --quiet
+		--volume band-linux-target:/target --env CARGO_TARGET_DIR=/target "$@"
+}
+
+linux() {
+	in_linux band-linux cargo test --locked --quiet
+}
+
+# Only a privileged container may lay out networks.
+lab() {
+	need_cmd nix
+	bands=$(nix eval --json --file lab/bands.nix) || err "lab/bands.nix is wrong"
+	in_linux --privileged --env BAND_LAB_BANDS="$bands" band-linux \
+		cargo test --locked --release --package band --test lab -- --ignored
 }
 
 e2e() {
@@ -118,10 +131,10 @@ main() {
 	ROOT=$(cd "$(dirname "$0")/.." && pwd) || err "cannot find the repository"
 	ensure cd "$ROOT"
 
-	[ $# -gt 0 ] || set -- lint test linux kani lean fuzz e2e
+	[ $# -gt 0 ] || set -- lint test linux kani lean fuzz lab e2e
 	for check in "$@"; do
 		case $check in
-		lint | linux | kani | lean | fuzz | e2e | mutants) ;;
+		lint | linux | kani | lean | fuzz | lab | e2e | mutants) ;;
 		test) check=run_tests ;;
 		-h)
 			usage

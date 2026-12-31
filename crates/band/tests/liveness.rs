@@ -4,6 +4,7 @@ mod common;
 
 use std::{
     fs::{self, File},
+    net::SocketAddr,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -429,17 +430,14 @@ fn a_quiet_host_that_answers_is_not_called_silent() {
 }
 
 /// The same host at another address, with a home of its own.
-fn copy_of(host: &Host, address: &str, home: &Path) -> Host {
+fn copy_of(host: &Host, address: SocketAddr, home: &Path) -> Host {
     fs::create_dir(home).expect("the home is new");
 
     for key in ["ml-dsa-87.key", "ed25519.key"] {
         fs::copy(host.home.join(key), home.join(key)).expect("the host has keys");
     }
 
-    Host {
-        home: home.to_owned(),
-        line: host.line.replace(host.address(), address),
-    }
+    Host::new(home.to_owned(), address)
 }
 
 /// The copy starts later, so it stands for an earlier run of the host whose

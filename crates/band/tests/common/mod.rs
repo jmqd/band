@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -26,8 +26,9 @@ use iroh::{
 use rustls::crypto::aws_lc_rs;
 use tempfile::TempDir;
 
-/// How long anything may take before a test gives up on it.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long anything may take before a test gives up on it. In the lab, a host
+/// may need several syncs with every other, many of which time out.
+const PATIENCE: Duration = Duration::from_secs(90);
 
 pub struct Host {
     pub home: PathBuf,
@@ -63,15 +64,8 @@ pub fn endpoint(key: SecretKey) -> Builder {
 
 pub fn hosts<const N: usize>(dir: &TempDir) -> [Host; N] {
     std::array::from_fn(|n| {
-        let home = dir.path().join(n.to_string());
-        let keygen = band().arg("keygen").arg("--home").arg(&home).output();
-        let keygen = keygen.expect("band keygen runs");
-        assert!(keygen.status.success(), "{keygen:?}");
-
-        Host {
-            home,
-            line: format!("{} 127.0.0.1:{}", stdout(&keygen).trim(), free_port()),
-        }
+        let address = (Ipv4Addr::LOCALHOST, free_port()).into();
+        Host::new(dir.path().join(n.to_string()), address)
     })
 }
 
@@ -96,15 +90,23 @@ pub fn members(dir: &TempDir, name: &str, hosts: &[&Host]) -> PathBuf {
 }
 
 impl Host {
+    /// Creates the keys of a host that will listen on `address`.
+    pub fn new(home: PathBuf, address: SocketAddr) -> Self {
+        let keygen = band().arg("keygen").arg("--home").arg(&home).output();
+        let keygen = keygen.expect("band keygen runs");
+        assert!(keygen.status.success(), "{keygen:?}");
+        let line = format!("{} {address}", stdout(&keygen).trim());
+        Self { home, line }
+    }
+
     pub fn id(&self) -> &str {
         self.line.split(' ').next().expect("a line holds an ID")
     }
 
-    pub fn address(&self) -> &str {
-        self.line
-            .rsplit(' ')
-            .next()
-            .expect("a line ends in an address")
+    pub fn address(&self) -> SocketAddr {
+        let address = self.line.rsplit(' ').next();
+        let address = address.expect("a line ends in an address");
+        address.parse().expect("an address")
     }
 
     /// A daemon that syncs every second.
@@ -129,7 +131,6 @@ impl Host {
     pub async fn endpoint(&self) -> Endpoint {
         let key = fs::read(self.home.join("ed25519.key")).expect("the key is readable");
         let key = key[..].try_into().expect("a key is 32 bytes");
-        let address: SocketAddr = self.address().parse().expect("an address");
 
         endpoint(SecretKey::from_bytes(key))
             .alpns(
@@ -138,7 +139,7 @@ impl Host {
                     .into(),
             )
             .clear_ip_transports()
-            .bind_addr(address)
+            .bind_addr(self.address())
             .expect("one address")
             .bind()
             .await
@@ -235,13 +236,15 @@ impl Host {
     }
 
     pub fn eventually_sees(&self, about: &Host, expected: &str) {
-        eventually(&format!("a host is seen as {expected}"), || {
+        let (here, there) = (self.address(), about.address());
+        eventually(&format!("{here} sees {there} as {expected}"), || {
             (self.liveness_of(about) == expected).then_some(())
         });
     }
 
     pub fn eventually_knows(&self, about: &Host, expected: &str) {
-        eventually(&format!("a host learns {expected:?}"), || {
+        let (here, there) = (self.address(), about.address());
+        eventually(&format!("{here} learns {expected:?} of {there}"), || {
             (self.payload_of(about) == expected).then_some(())
         });
     }
