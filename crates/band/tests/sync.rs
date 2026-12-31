@@ -3,12 +3,12 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use anyhow::Result;
-use band::sync::{ALPN, NEWS_ALPN, Synced, exchange, hear_news, lock, tell_news};
+use band::sync::{ALPN, NEWS_ALPN, Shared, Synced, exchange, hear_news, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -137,7 +137,7 @@ fn run<T>(test: impl Future<Output = T>) -> T {
 
 /// Syncs the first two hosts over a pipe that holds `width` bytes. The first
 /// reads only `cut` bytes before the connection breaks.
-fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Result<Synced>; 2] {
+fn sync(a: &Shared, b: &Shared, width: usize, cut: u64) -> [Result<Synced>; 2] {
     run(async {
         let (near, far) = duplex(width);
         // Each future owns its end, so that when one gives up the other sees
@@ -157,8 +157,8 @@ fn sync(a: &Mutex<Registry>, b: &Mutex<Registry>, width: usize, cut: u64) -> [Re
 
 /// `teller` tells the other what it knows of `authors`.
 fn news(
-    teller: &Mutex<Registry>,
-    listener: &Mutex<Registry>,
+    teller: &Shared,
+    listener: &Shared,
     authors: &BTreeSet<HostId>,
     width: usize,
 ) -> [Result<Synced>; 2] {
@@ -224,12 +224,12 @@ proptest! {
         let expected = both(&a, &b).digest();
         let missing = counts(&a).iter().zip(counts(&b)).filter(|(a, b)| *a < b).count();
         let enough = (4 + 32 + 2 * counts(&a).len()) + (4 + 32 * missing);
-        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        let (a, b) = (Shared::new(a), Shared::new(b));
         for result in sync(&a, &b, width, enough as u64) {
             prop_assert!(matches!(result, Ok(Synced::Alike)), "{result:?}");
         }
-        prop_assert_eq!(lock(&a).digest(), expected.clone());
-        prop_assert_eq!(lock(&b).digest(), expected);
+        prop_assert_eq!(a.read().digest(), expected.clone());
+        prop_assert_eq!(b.read().digest(), expected);
     }
 
     #[test]
@@ -246,9 +246,9 @@ proptest! {
         }
         let ahead = counts(&before).iter().zip(&claims).filter(|(ours, claim)| ours < claim).count();
         let sent = [frame(&summary), frame(&link.repeat(ahead + extra))].concat();
-        let registry = Mutex::new(before);
+        let registry = Shared::new(before);
         let _outcome = run(exchange(&registry, &KEYS[1].id(), tokio::io::sink(), &sent[..]));
-        prop_assert_eq!(lock(&registry).digest(), digest);
+        prop_assert_eq!(registry.read().digest(), digest);
     }
 
     #[test]
@@ -264,13 +264,13 @@ proptest! {
         let others: BTreeSet<_> = KEYS.iter().map(|key| key.id()).filter(|id| !about.contains(id)).collect();
         let expected = both(&a, &b).digest_about(&about);
         let before = [&a, &b].map(|host| host.digest_about(&others));
-        let hosts = [Mutex::new(a), Mutex::new(b)];
+        let hosts = [Shared::new(a), Shared::new(b)];
         for result in news(&hosts[0], &hosts[1], &about, width) {
             prop_assert!(result.is_ok(), "{result:?}");
         }
         for (host, before) in hosts.iter().zip(before) {
-            prop_assert_eq!(lock(host).digest_about(&about), expected.clone());
-            prop_assert_eq!(lock(host).digest_about(&others), before);
+            prop_assert_eq!(host.read().digest_about(&about), expected.clone());
+            prop_assert_eq!(host.read().digest_about(&others), before);
         }
     }
 
@@ -281,12 +281,12 @@ proptest! {
         width in 1..20_000usize,
     ) {
         let expected = both(&a, &b).digest();
-        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        let (a, b) = (Shared::new(a), Shared::new(b));
         for result in sync(&a, &b, width, u64::MAX) {
             prop_assert!(result.is_ok(), "{result:?}");
         }
-        prop_assert_eq!(lock(&a).digest(), expected.clone());
-        prop_assert_eq!(lock(&b).digest(), expected);
+        prop_assert_eq!(a.read().digest(), expected.clone());
+        prop_assert_eq!(b.read().digest(), expected);
     }
 
     #[test]
@@ -297,12 +297,12 @@ proptest! {
     ) {
         let (before_a, before_b) = (a.clone(), b.clone());
         let expected = both(&a, &b);
-        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        let (a, b) = (Shared::new(a), Shared::new(b));
         let _broken = sync(&a, &b, 1 << 16, cut);
 
         // Nothing was lost and nothing was invented.
         for (now, before) in [(&a, before_a), (&b, before_b)] {
-            let now = lock(now);
+            let now = now.read();
             prop_assert_eq!(both(&now, &before).digest(), now.digest());
             prop_assert_eq!(both(&expected, &now).digest(), expected.digest());
         }
@@ -310,8 +310,8 @@ proptest! {
         for result in sync(&a, &b, 1 << 16, u64::MAX) {
             prop_assert!(result.is_ok(), "{result:?}");
         }
-        prop_assert_eq!(lock(&a).digest(), expected.digest());
-        prop_assert_eq!(lock(&b).digest(), expected.digest());
+        prop_assert_eq!(a.read().digest(), expected.digest());
+        prop_assert_eq!(b.read().digest(), expected.digest());
     }
 
     #[test]
@@ -332,7 +332,7 @@ proptest! {
         let peer = KEYS[1].id();
 
         for is_news in [false, true] {
-            let registry = Mutex::new(before.clone());
+            let registry = Shared::new(before.clone());
             let result = if is_news {
                 run(hear_news(&registry, &peer, tokio::io::sink(), &sent[..]))
             } else {
@@ -342,8 +342,8 @@ proptest! {
             };
             prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
             // Only a peer that keeps to the protocol counts as up.
-            prop_assert!(honest || lock(&registry).member(&peer).unwrap().liveness == up_before);
-            prop_assert_eq!(lock(&registry).digest(), expected.digest());
+            prop_assert!(honest || registry.read().member(&peer).unwrap().liveness == up_before);
+            prop_assert_eq!(registry.read().digest(), expected.digest());
         }
     }
 }
@@ -412,18 +412,18 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
         called.take_news();
         let mut calling = holding(&[]);
         let _heart = open(caller, &mut calling, 2);
-        let (calling, called) = (Mutex::new(calling), Mutex::new(called));
+        let (calling, called) = (Shared::new(calling), Shared::new(called));
 
         for result in sync(&calling, &called, 1 << 16, u64::MAX) {
             result.unwrap();
         }
 
         assert_eq!(
-            lock(&called).member(&caller.id()).unwrap().liveness,
+            called.read().member(&caller.id()).unwrap().liveness,
             Liveness::Alive
         );
         assert!(
-            lock(&called).take_news().contains(&caller.id()),
+            called.update(Registry::take_news).contains(&caller.id()),
             "returns: {returns}"
         );
     }
@@ -433,17 +433,17 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
 #[test]
 fn heartbeats_get_through_even_if_no_record_does() {
     // The second host also holds a record, which will not arrive.
-    let earlier = Mutex::new(SESSIONS[1].clone());
-    let later = Mutex::new(both(&SESSIONS[3], &holding(&RECORDS[..1])));
-    let digest = lock(&later).digest();
+    let earlier = Shared::new(SESSIONS[1].clone());
+    let later = Shared::new(both(&SESSIONS[3], &holding(&RECORDS[..1])));
+    let digest = later.read().digest();
     let until_records = 4 + Summary::of(&digest).encode().len() + 4 + digest.encode().len();
     let [cut_off, _] = sync(&earlier, &later, 1 << 16, until_records as u64);
     assert!(cut_off.is_err());
     let author = KEYS[0].id();
-    assert!(lock(&earlier).announcement(&author).is_none());
+    assert!(earlier.read().announcement(&author).is_none());
     assert_eq!(
-        lock(&earlier).heartbeat(&author),
-        lock(&later).heartbeat(&author)
+        earlier.read().heartbeat(&author),
+        later.read().heartbeat(&author)
     );
 }
 
@@ -468,9 +468,9 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
             .max()
             .unwrap() as u64;
     let got = [(); 2].map(|()| {
-        let (asking, asked) = (Mutex::new(empty()), Mutex::new(full.clone()));
+        let (asking, asked) = (Shared::new(empty()), Shared::new(full.clone()));
         let _cut_off = sync(&asking, &asked, 1 << 20, ten + 4);
-        asking.into_inner().unwrap().digest()
+        asking.read().digest()
     });
     assert_ne!(got[0], got[1]);
 }
@@ -478,10 +478,10 @@ fn two_hosts_that_are_cut_off_have_sent_different_records() {
 #[test]
 fn a_host_learns_whom_only_the_other_lists_as_a_member() {
     let [ours, theirs] = [&KEYS[..2], &KEYS[..]]
-        .map(|keys| Mutex::new(Registry::new(keys.iter().map(|key| key.id()))));
+        .map(|keys| Shared::new(Registry::new(keys.iter().map(|key| key.id()))));
 
     for key in &*KEYS {
-        lock(&theirs).merge(announce(key, 1, b"up"), ANY_TIME);
+        theirs.merge(announce(key, 1, b"up"));
     }
 
     let strangers = sync(&ours, &theirs, 1 << 16, u64::MAX).map(|result| match result.unwrap() {
@@ -494,7 +494,7 @@ fn a_host_learns_whom_only_the_other_lists_as_a_member() {
 
 #[test]
 fn a_frame_that_claims_to_be_huge_is_refused_unread() {
-    let registry = Mutex::new(holding(&[]));
+    let registry = Shared::new(holding(&[]));
     let result = run(async {
         let mut sent = vec![];
         let claim = u32::MAX.to_be_bytes();

@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Result;
-use band::sync::{self, exchange, hear_news, lock};
+use band::sync::{self, Shared, exchange, hear_news};
 use band_core::{
     identity::HostId,
     liveness::Liveness,
@@ -168,7 +168,7 @@ struct StandIn {
     /// How many calls of each kind have come, in the order of `Call`.
     calls: Arc<[AtomicUsize; 3]>,
     /// What it has learned about its one caller.
-    registry: Arc<Mutex<Registry>>,
+    registry: Arc<Shared>,
 }
 
 impl StandIn {
@@ -182,7 +182,7 @@ impl StandIn {
         let endpoint = host.endpoint().await;
         let caller: HostId = caller.id().parse().expect("a host ID");
         let calls = Arc::new([const { AtomicUsize::new(0) }; 3]);
-        let registry = Arc::new(Mutex::new(Registry::new([caller])));
+        let registry = Arc::new(Shared::new(Registry::new([caller])));
         let stand_in = Self {
             calls: calls.clone(),
             registry: registry.clone(),
@@ -212,16 +212,12 @@ impl StandIn {
     }
 
     fn verdict_on(&self, caller: &HostId) -> Liveness {
-        let registry = lock(&self.registry);
+        let registry = self.registry.read();
         registry.member(caller).expect("its one member").liveness
     }
 }
 
-async fn serve(
-    connection: Connection,
-    registry: Arc<Mutex<Registry>>,
-    caller: HostId,
-) -> Result<()> {
+async fn serve(connection: Connection, registry: Arc<Shared>, caller: HostId) -> Result<()> {
     let (mut send, mut receive) = connection.accept_bi().await?;
 
     match Call::of(&connection) {
@@ -313,7 +309,7 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     });
     is_busy.store(false, Ordering::Relaxed);
     eventually("the news arrives", || {
-        let registry = lock(&peer.registry);
+        let registry = peer.registry.read();
         registry.announcement(&id).map(|_| ())
     });
     eventually("it leaves the other alone again", || {

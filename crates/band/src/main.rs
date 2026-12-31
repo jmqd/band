@@ -1,15 +1,10 @@
-mod daemon;
-mod home;
-mod members;
-
 use std::{io::Write, path::PathBuf};
 
 use anyhow::{Result, bail};
+use band::{home::Home, machine, members::Members};
 use band_core::interval::Interval;
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-use crate::{home::Home, members::Members};
 
 /// Self-organizing hosts over a gossip mesh.
 #[derive(Parser)]
@@ -102,8 +97,8 @@ async fn run(command: Command) -> Result<()> {
             sync_every,
         } => {
             let members = Members::load(&members)?;
-            let result = daemon::run(Home::new(home.home), members, sync_every).await;
-            daemon::flush_log();
+            let result = machine::run(Home::new(home.home), members, sync_every).await;
+            machine::flush_log();
             result?;
         }
         Command::Rollcall(home) => {

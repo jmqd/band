@@ -4,10 +4,10 @@
 //! must finish, hold only genuine records and heartbeats, and never go back.
 #![no_main]
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use arbitrary::Arbitrary;
-use band::sync::{exchange, hear_news, lock, tell_news};
+use band::sync::{Shared, exchange, hear_news, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -163,7 +163,7 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    let registry = Mutex::new(registry);
+    let registry = Shared::new(registry);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime starts");
@@ -181,7 +181,7 @@ fuzz_target!(|input: Input| {
         }
     });
 
-    let after = lock(&registry);
+    let after = registry.read();
     assert!(before.missing_from(&after.digest()).is_empty(), "went back");
     let mut again = after.clone();
     hear(&mut again, &before.digest());

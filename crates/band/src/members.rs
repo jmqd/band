@@ -1,9 +1,10 @@
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use band::sync::MAX_MEMBERS;
 use band_core::identity::HostId;
 use iroh::EndpointId;
+
+use crate::sync::MAX_MEMBERS;
 
 #[derive(Clone, Copy)]
 pub struct Member {
