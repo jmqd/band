@@ -608,6 +608,12 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
         unreachable!("three hosts were started")
     };
 
+    // It must be up before it can freeze.
+    for host in [author, witness] {
+        host.eventually_sees(frozen, "alive");
+        frozen.eventually_sees(host, "alive");
+    }
+
     must(&["pause", &frozen.container]);
     author.announce("while you slept");
     witness.eventually_knows(author, "while you slept");
