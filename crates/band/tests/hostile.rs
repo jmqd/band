@@ -3,10 +3,10 @@
 
 mod common;
 
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use band::sync;
-use common::{Host, Running, endpoint, eventually, hosts, line_about, members, stderr, stdout};
+use common::{Host, PATIENCE, Running, endpoint, hosts, line_about, members, stderr, stdout};
 use iroh::{EndpointAddr, SecretKey};
 use tempfile::TempDir;
 use tokio::{net::UdpSocket, time::timeout};
@@ -16,9 +16,8 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
-    let log = dir.path().join("log");
-    let mut daemon = hosts[0].daemon(&members);
-    let _running = Running::start(daemon.stderr(fs::File::create(&log).unwrap()));
+    let log = Arc::default();
+    let _running = Running::start_logged(&mut hosts[0].daemon(&members), &log);
 
     // The second host hangs up on everyone, with words that would end the
     // answer to a roll call if the daemon repeated them as they are.
@@ -43,11 +42,10 @@ async fn words_from_the_network_cannot_pass_for_the_daemons_own() {
         "{rollcall:?}"
     );
 
-    let log = eventually("the daemon complains", || {
-        let log = fs::read_to_string(&log).unwrap();
-        log.contains("no sync with").then_some(log)
-    });
-    assert!(log.lines().all(|line| line.starts_with("band: ")), "{log}");
+    log.until_says("no sync with");
+    let lines = log.lines();
+    let is_its_own = |line: &String| line.starts_with("band: ");
+    assert!(lines.iter().all(is_its_own), "{lines:?}");
 }
 
 /// Under a flood, a host lets in only members, and only once they show that
@@ -62,12 +60,25 @@ async fn a_flood_keeps_strangers_out_and_members_in() {
     let packets = first_packets(400).await;
 
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let quiet = Duration::from_millis(500);
-    assert!(!is_asked_for_proof(&stranger, &packets[..200], flooded, quiet).await);
+    send_all(&stranger, &packets[..200], flooded).await;
     // The third host is down, and someone else speaks from its address.
     let forger = UdpSocket::bind(absent.address()).await.unwrap();
-    let patience = Duration::from_secs(20);
-    assert!(is_asked_for_proof(&forger, &packets[200..], flooded, patience).await);
+    send_all(&forger, &packets[200..], flooded).await;
+    let mut answer = [0; 2048];
+
+    loop {
+        let answered = timeout(PATIENCE, forger.recv(&mut answer)).await;
+        answered.expect("the host answers").unwrap();
+
+        if asks_for_proof(&answer) {
+            break;
+        }
+    }
+
+    // The stranger came first, so whatever the host has to say to it is here.
+    while stranger.try_recv(&mut answer).is_ok() {
+        assert!(!asks_for_proof(&answer), "a stranger may knock again");
+    }
 
     let rollcall = caller.ask("rollcall", &[]);
     let answer = stdout(&rollcall);
@@ -113,30 +124,15 @@ async fn first_packets(count: usize) -> Vec<Vec<u8>> {
     packets.into_values().collect()
 }
 
-/// Sends `packets` to `host`, and returns whether it asks for proof of the
-/// sender's address before it has been silent for `patience`.
-async fn is_asked_for_proof(
-    from: &UdpSocket,
-    packets: &[Vec<u8>],
-    host: &Host,
-    patience: Duration,
-) -> bool {
+async fn send_all(from: &UdpSocket, packets: &[Vec<u8>], to: &Host) {
     for packet in packets {
-        from.send_to(packet, host.address())
-            .await
-            .expect("the packet is sent");
+        let sent = from.send_to(packet, to.address()).await;
+        sent.expect("the packet is sent");
     }
+}
 
-    let mut answer = [0; 2048];
-
-    while let Ok(received) = timeout(patience, from.recv(&mut answer)).await {
-        received.expect("the socket works");
-
-        // The type of a long-header packet in version 1; 3 is Retry.
-        if answer[0] >> 4 == 0b1111 {
-            return true;
-        }
-    }
-
-    false
+/// Whether a host wants the sender to show that it gets what is sent to its
+/// address. That is the type of a long-header packet in version 1; 3 is Retry.
+fn asks_for_proof(packet: &[u8]) -> bool {
+    packet[0] >> 4 == 0b1111
 }

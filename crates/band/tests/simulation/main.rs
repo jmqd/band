@@ -10,10 +10,11 @@ mod world;
 
 use std::{collections::BTreeSet, env, num::NonZero, sync::Mutex, thread, time::Duration};
 
-use band_core::{liveness::Liveness, record::Announcement};
+use band::platform::Protocol;
+use band_core::{liveness::Liveness, record::Announcement, registry::Registry};
 use bands::{Description, Quality, description, descriptions};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IteratorRandom};
-use tokio::{runtime, time::sleep};
+use tokio::runtime;
 use world::{Band, Place};
 
 /// A frozen host must not count the time that it missed, or it would find
@@ -25,7 +26,7 @@ async fn a_host_that_was_frozen_gives_the_others_time_to_be_heard() {
     band.until_sees(frozen, other, Liveness::Alive).await;
     band.freeze(frozen);
     band.until_sees(other, frozen, Liveness::Silent).await;
-    sleep(Duration::from_secs(3600)).await;
+    band.pass(60 * MINUTE).await;
     // Nobody can reach it when it thaws, so in the end it must call them
     // silent.
     band.cut(&band.hosts(), &(frozen..frozen + 1));
@@ -34,6 +35,257 @@ async fn a_host_that_was_frozen_gives_the_others_time_to_be_heard() {
     // Six intervals of a second, one of which may have gone by before it froze,
     // and then two calls that it gives three seconds each.
     assert!(took >= Duration::from_secs(5 + 6), "it took {took:?}");
+}
+
+/// So long that a regular sync hardly ever comes.
+const NEVER: &str = "3600";
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn news_does_not_wait_for_the_regular_sync() {
+    let mut band = Band::off(&Description::of(7), NEVER, 0);
+    band.boot_all();
+    let news = band.announce(0, "hear, hear");
+
+    for host in 1..7 {
+        band.until_knows(host, 0, Some(&news)).await;
+    }
+
+    // A host that stops says so, and one that returns does too.
+    band.stop(0).await;
+
+    for host in 1..7 {
+        band.until_sees(host, 0, Liveness::Stopped).await;
+    }
+
+    let missed = band.announce(1, "missed it");
+
+    for host in 2..7 {
+        band.until_knows(host, 1, Some(&missed)).await;
+    }
+
+    band.boot(0);
+
+    for host in 1..7 {
+        band.until_sees(host, 0, Liveness::Alive).await;
+    }
+
+    // It catches up at once too.
+    band.until_knows(0, 1, Some(&missed)).await;
+}
+
+/// Its clock puts each session above the last. If it did not, the greater hash
+/// would win, and some restart out of several would find itself superseded.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_restarts_opens_a_later_session_at_once() {
+    let mut band = Band::start(&Description::of(2), 0);
+
+    for _ in 0..20 {
+        // By then the other has told it of its last session.
+        band.until_sees(0, 1, Liveness::Alive).await;
+        band.pass(MINUTE).await;
+        band.kill(0);
+        band.boot(0);
+    }
+
+    band.pass(MINUTE).await;
+    assert_eq!(band.logged(0, "a later session of this host"), 0);
+}
+
+/// Nothing but the answers to its second tries shows that this host is up.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_misses_one_ping_of_two_is_alive() {
+    let band = Band::start(&Description::of(2), 0);
+    let (observer, flaky) = (0, 1);
+    band.refuse(observer, |_| true);
+    let mut pings = 0;
+    band.refuse(flaky, move |protocol| {
+        pings += usize::from(protocol == Protocol::Ping);
+        protocol != Protocol::Ping || pings % 2 == 1
+    });
+    band.until_sees(observer, flaky, Liveness::Alive).await;
+    let silent = band.never_sees(observer, flaky, Liveness::Silent, 10 * MINUTE);
+    silent.await;
+    assert!(band.calls(observer, &(flaky..flaky + 1), Protocol::Ping) > 20);
+}
+
+/// Each dial costs the host a handshake, and a thousand at once would make them
+/// all too slow to succeed.
+#[tokio::test(start_paused = true)]
+async fn many_quiet_hosts_are_not_dialed_all_at_once() {
+    let mut band = Band::off(&Description::of(21), "1", 0);
+    band.boot(0);
+    let silent = |registry: &Registry| {
+        let members = registry.iter();
+
+        members
+            .filter(|(_, member)| member.liveness == Liveness::Silent)
+            .count()
+    };
+    let mut first = 0;
+    band.until(0, "some are silent", |registry| {
+        first = silent(registry);
+        first > 0
+    })
+    .await;
+    assert!(first <= 8, "{first} were dialed together");
+    band.until(0, "all are silent", |registry| silent(registry) == 20)
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
+    let mut band = Band::off(&Description::of(2), NEVER, 0);
+    let (teller, busy) = (0, 1);
+    let calls = |band: &Band| {
+        [Protocol::Sync, Protocol::News].map(|kind| band.calls(teller, &(busy..busy + 1), kind))
+    };
+    // The first call of each kind fails too.
+    let mut came = vec![];
+    band.refuse(busy, move |protocol| {
+        let is_first = !came.contains(&protocol);
+        came.push(protocol);
+        is_first
+    });
+    band.boot_all();
+    band.until_sees(busy, teller, Liveness::Alive).await;
+    // It has now told the other everything, and seen that nothing is missing.
+    band.pass(MINUTE).await;
+    let before = calls(&band);
+    band.pass(MINUTE).await;
+    assert_eq!(calls(&band), before, "it leaves the other alone");
+
+    band.refuse(busy, |protocol| protocol != Protocol::Ping);
+    let news = band.announce(teller, "hear, hear");
+    band.pass(MINUTE).await;
+    let [_, told] = calls(&band);
+    assert!(told > before[1] + 1, "it tries more than once");
+    band.refuse(busy, |_| false);
+    band.until_knows(busy, teller, Some(&news)).await;
+    band.pass(MINUTE).await;
+    let after = calls(&band);
+    band.pass(MINUTE).await;
+    assert_eq!(calls(&band), after, "it leaves the other alone again");
+}
+
+/// Each piece of news misses a host now and then. With so many at once, that
+/// would leave someone without a record if nobody looked for what it missed.
+#[tokio::test(start_paused = true)]
+async fn a_band_that_restarts_all_at_once_needs_no_regular_sync() {
+    let mut band = Band::off(&Description::of(60), NEVER, 0);
+    band.boot_all();
+    let announced: Vec<_> = band.hosts().map(|n| band.announce(n, "hello")).collect();
+    band.hosts().for_each(|host| band.kill(host));
+    band.boot_all();
+
+    for host in band.hosts() {
+        for (author, announcement) in announced.iter().enumerate() {
+            band.until_knows(host, author, Some(announcement)).await;
+        }
+    }
+}
+
+/// However large the band, a host starts one sync in each interval.
+#[tokio::test(start_paused = true)]
+async fn an_idle_host_syncs_with_one_other_at_a_time() {
+    let band = Band::start(&Description::of(6), 0);
+    // Until the news of its start is out.
+    band.pass(MINUTE).await;
+    let before = band.calls(0, &band.hosts(), Protocol::Sync);
+    band.pass(10 * MINUTE).await;
+    let syncs = band.calls(0, &band.hosts(), Protocol::Sync) - before;
+    // One more or less with each of the five others.
+    assert!((595..=605).contains(&syncs), "{syncs} syncs in 600 seconds");
+}
+
+/// It cannot know that it is no longer cut off.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_finds_everyone_silent_still_says_that_it_stops() {
+    let mut band = Band::start(&Description::of(2), 0);
+    let (stopping, other) = (0, 1);
+
+    for (round, heals) in [false, true].into_iter().enumerate() {
+        band.until_sees(other, stopping, Liveness::Alive).await;
+        band.cut(&band.hosts(), &band.hosts());
+        band.until_sees(stopping, other, Liveness::Silent).await;
+
+        if heals {
+            band.mend();
+        }
+
+        band.stop(stopping).await;
+        // Only the first time did it reach nobody.
+        assert_eq!(band.logged(stopping, "could not tell"), 1, "{round}");
+
+        if heals {
+            band.until_sees(other, stopping, Liveness::Stopped).await;
+        } else {
+            band.until_sees(other, stopping, Liveness::Silent).await;
+            band.mend();
+            band.boot(stopping);
+        }
+    }
+}
+
+/// Most of this band is down, so the two hosts that are up sync with each other
+/// too rarely to see the other's beats in time. Only by dialing can one tell
+/// that the other is up.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_host_that_answers_is_not_called_silent() {
+    let mut band = Band::off(&Description::of(20), "1", 0);
+    band.boot(0);
+    band.boot(1);
+    band.until_sees(0, 1, Liveness::Alive).await;
+    band.until_sees(0, 2, Liveness::Silent).await;
+    band.never_sees(0, 1, Liveness::Silent, 10 * MINUTE).await;
+}
+
+/// The records of a host that one members file lacks come again at every sync,
+/// but the log should say so once.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_is_missing_from_one_members_file_is_reported_there_once() {
+    let mut band = Band::off(&Description::of(3), "1", 0);
+    let (added, updated, behind) = (0, 1, 2);
+    band.unlist(behind, added);
+    band.boot_all();
+    let news = band.announce(added, "hello");
+    band.until_knows(updated, added, Some(&news)).await;
+    band.pass(10 * MINUTE).await;
+    let line = format!(
+        "{} lists {} as a member",
+        band.name(updated),
+        band.name(added)
+    );
+    assert_eq!(band.logged(behind, &line), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosts_that_are_down_cost_a_line_each_and_hold_up_nobody() {
+    let mut band = Band::off(&Description::of(7), "1", 0);
+    band.boot(0);
+    // One round of six hosts, and the time that the last one has to answer.
+    // In turn, they would take three times as long.
+    band.pass(Duration::from_secs(6 + 3 + 1)).await;
+    let lost = |band: &Band, host| {
+        let line = format!("no sync with {}", band.name(host));
+        band.logged(0, &line)
+    };
+    let found = |band: &Band, host| {
+        let line = format!("syncing with {} again", band.name(host));
+        band.logged(0, &line)
+    };
+
+    for host in 1..7 {
+        assert_eq!(lost(&band, host), 1);
+    }
+
+    band.boot(1);
+    band.pass(10 * MINUTE).await;
+    assert_eq!((lost(&band, 1), found(&band, 1)), (1, 1));
+
+    for host in 2..7 {
+        assert_eq!((lost(&band, host), found(&band, host)), (1, 0));
+    }
 }
 
 /// Harms every band at random for a while, then heals it and checks that all
@@ -150,7 +402,8 @@ async fn harm(band: &mut Band, seed: u64) {
             ),
         }
 
-        sleep(Duration::from_millis(dice.random_range(1..3_000))).await;
+        let pause = Duration::from_millis(dice.random_range(1..3_000));
+        band.pass(pause).await;
     }
 
     down.into_iter().for_each(|host| band.boot(host));

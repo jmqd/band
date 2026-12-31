@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Host, eventually, hosts, line_about, members, stdout};
+use common::{Host, hosts, line_about, members, stdout};
 use tempfile::TempDir;
 
 #[test]
@@ -56,7 +56,8 @@ fn a_host_outside_the_band_gets_no_answer() {
     let _member = member.run(&real);
     let _stranger = stranger.run(&forged);
 
-    eventually("the stranger is told why", || {
+    // On a slow machine the refusal can come too late to say why.
+    let is_told_why = (0..10).any(|_| {
         let output = stranger.ask("rollcall", &[]);
         let text = stdout(&output);
         assert!(!output.status.success(), "{text}");
@@ -65,9 +66,9 @@ fn a_host_outside_the_band_gets_no_answer() {
             "{text}"
         );
 
-        // On a slow machine the refusal can come too late the first time.
-        text.contains("not a member").then_some(())
+        text.contains("not a member")
     });
+    assert!(is_told_why);
 }
 
 #[test]

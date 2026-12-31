@@ -7,7 +7,7 @@ mod common;
 
 use std::process::{Command, Output};
 
-use common::eventually;
+use common::Running;
 
 const IMAGE: &str = "band-power";
 
@@ -72,17 +72,10 @@ impl Machine {
         ids
     }
 
-    fn boot(&self) {
+    /// Starts a daemon that runs until the power is cut.
+    fn boot(&self) -> Running {
         let run = "exec band daemon --home /disk/band --members /members --sync-every 1";
-        must(&["exec", "--detach", &self.0, "sh", "-c", run]);
-        self.eventually("band members --home /disk/band");
-    }
-
-    fn eventually(&self, script: &str) {
-        eventually(script, || {
-            let output = docker(&["exec", &self.0, "sh", "-euc", script]);
-            output.status.success().then_some(())
-        });
+        Running::start(Command::new("docker").args(["exec", &self.0, "sh", "-c", run]))
     }
 
     fn assert_saved(&self, payload: &str) {
@@ -107,7 +100,7 @@ fn a_power_cut_loses_no_key_and_no_confirmed_record() {
     assert_eq!(machine.keygen(), ids);
 
     for n in 1..=8 {
-        machine.boot();
+        let _running = machine.boot();
         let announce = format!("band announce --home /disk/band payload-{n}");
         machine.sh(&announce);
         machine.cut_power();
@@ -134,7 +127,7 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
     machine.cut_power();
     assert_eq!(machine.keygen(), ids);
 
-    machine.boot();
+    let _first = machine.boot();
 
     for payload in ["older", "newer"] {
         machine.sh(&format!(
@@ -146,7 +139,7 @@ fn a_power_cut_after_a_crash_takes_back_nothing_that_was_shown() {
     put("announcement", "/older");
     machine.sh("sync /disk/band");
     put("announcement", "/newer");
-    machine.boot();
+    let _second = machine.boot();
     machine.sh("band members --home /disk/band | grep --quiet newer");
     machine.cut_power();
     machine.assert_saved("newer");

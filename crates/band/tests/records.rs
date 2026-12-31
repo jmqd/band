@@ -1,13 +1,14 @@
 mod common;
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -17,7 +18,7 @@ use band_core::{
     announcer::Announcer, clock::WallTime, identity::WorkingKey, payload::Payload,
     registry::Registry,
 };
-use common::{Host, Running, eventually, hosts, members, stderr, stdout};
+use common::{Host, Log, PATIENCE, Running, hosts, members, stderr, stdout};
 use tempfile::TempDir;
 
 #[test]
@@ -66,11 +67,12 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
     let _witness = witness.run(&members);
     let mut last = String::new();
 
-    for life in 0..8u64 {
+    for life in 0..8 {
         let running = author.run(&members);
         // At least one announcement succeeds, and death may strike at any time.
         let mut confirmed = vec![(author.announce("alive"), "alive".to_owned())];
         let dead = AtomicBool::new(false);
+        let (confirm, confirmations) = mpsc::channel();
         thread::scope(|scope| {
             let announcer = scope.spawn(|| {
                 for n in 0.. {
@@ -83,10 +85,12 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
 
                     if output.status.success() {
                         confirmed.push((stdout(&output).trim().to_owned(), payload));
+                        confirm.send(()).expect("the other end is open");
                     }
                 }
             });
-            thread::sleep(Duration::from_millis(50 + 37 * life));
+            // The next one is then under way already.
+            confirmations.iter().take(life).for_each(drop);
             drop(running);
             dead.store(true, Ordering::Relaxed);
             announcer.join().unwrap();
@@ -108,9 +112,7 @@ fn a_host_killed_while_announcing_keeps_every_record_it_confirmed() {
         }
 
         last = time.to_owned();
-        eventually("the witness learns the same", || {
-            (witness.record_of(author) == own).then_some(())
-        });
+        witness.eventually_holds(author, &own);
     }
 }
 
@@ -176,27 +178,16 @@ fn a_host_whose_announcements_are_dated_ahead_of_its_clock_says_so() {
     let saved = Announcer::new(Arc::new(key)).sign(&nothing, in_2099, payload);
     fs::write(ahead.home.join("announcement"), saved.as_bytes()).unwrap();
 
-    let logs = [0, 1].map(|n| dir.path().join(format!("log-{n}")));
-    let _running: Vec<_> = hosts
-        .iter()
-        .zip(&logs)
-        .map(|(host, log)| Running::start(host.daemon(&members).stderr(File::create(log).unwrap())))
-        .collect();
-    let warnings = |log| {
-        let log = fs::read_to_string(log).unwrap();
-        log.matches("ahead of its clock").count()
-    };
+    let logs: [Arc<Log>; 2] = Default::default();
+    let _running = [0, 1].map(|n| Running::start_logged(&mut hosts[n].daemon(&members), &logs[n]));
 
+    let warning = "ahead of its clock";
     normal.announce("on time");
-    eventually("it says so at the start", || {
-        (warnings(&logs[0]) == 1).then_some(())
-    });
+    logs[0].until_says(warning);
     assert_eq!(ahead.announce("in order"), "2099-01-01T00:00:00.001Z");
-    eventually("it says so again", || {
-        (warnings(&logs[0]) == 2).then_some(())
-    });
+    logs[0].until_says_times(warning, 2);
     normal.eventually_knows(ahead, "in order");
-    assert_eq!(warnings(&logs[1]), 0);
+    assert_eq!(logs[1].count(warning), 0);
 }
 
 #[test]
@@ -205,41 +196,26 @@ fn a_host_outside_the_band_neither_learns_nor_teaches() {
     let [member, other, stranger]: [Host; 3] = hosts(&dir);
     let real = members(&dir, "members", &[&member, &other]);
     let forged = members(&dir, "forged", &[&member, &other, &stranger]);
-    let _running = [member.run(&real), other.run(&real), stranger.run(&forged)];
+    let logs: [Arc<Log>; 2] = Default::default();
+    let _running = [
+        Running::start_logged(&mut member.daemon(&real), &logs[0]),
+        Running::start_logged(&mut other.daemon(&real), &logs[1]),
+        stranger.run(&forged),
+    ];
 
     stranger.announce("let me in");
     member.announce("first");
     other.eventually_knows(&member, "first");
-    // Every host has now tried every other at least once.
-    thread::sleep(Duration::from_secs(4));
+
+    for log in logs {
+        // Once more after that, so that it was there to be learned.
+        let refused = format!("refused endpoint {}", stranger.endpoint_id());
+        log.until_says_times(&refused, log.count(&refused) + 1);
+    }
 
     assert_eq!(stranger.record_of(&member), "-");
     let known = member.ask("members", &[]);
     assert!(!stdout(&known).contains(stranger.id()));
-}
-
-/// Its records come again at every sync, but the log should say so once.
-#[test]
-fn a_host_that_is_missing_from_one_members_file_is_reported_there_once() {
-    let dir = TempDir::new().unwrap();
-    let [added, updated, behind]: [Host; 3] = hosts(&dir);
-    let new = members(&dir, "new", &[&added, &updated, &behind]);
-    let old = members(&dir, "old", &[&updated, &behind]);
-    let log = dir.path().join("log");
-    let _running = [
-        added.run(&new),
-        updated.run(&new),
-        Running::start(behind.daemon(&old).stderr(File::create(&log).unwrap())),
-    ];
-
-    added.announce("hello");
-    updated.eventually_knows(&added, "hello");
-    let line = format!("{} lists {} as a member", updated.id(), added.id());
-    let lines = || fs::read_to_string(&log).unwrap().matches(&line).count();
-    eventually("the mismatch is reported", || (lines() > 0).then_some(()));
-    // Several more syncs bring the same records.
-    thread::sleep(Duration::from_secs(4));
-    assert_eq!(lines(), 1);
 }
 
 #[test]
@@ -318,16 +294,17 @@ fn a_stalled_disk_holds_up_nothing_but_announcing() {
     let made = Command::new("mkfifo").arg(&draft).status().unwrap();
     assert!(made.success());
     // One of these waits for the disk, and the other is turned away.
-    let mut announcements = ["never", "nor I"].map(|payload| {
+    let (send, ended) = mpsc::channel();
+
+    for payload in ["never", "nor I"] {
         let mut announcement = hosts[0].command("announce", &[payload]);
-        announcement.stderr(Stdio::null()).spawn().unwrap()
-    });
-    let refused = eventually("one announcement is turned away", || {
-        announcements
-            .iter_mut()
-            .find_map(|announcement| announcement.try_wait().unwrap())
-    });
-    assert!(!refused.success());
+        let mut announcement = announcement.stderr(Stdio::null()).spawn().unwrap();
+        let send = send.clone();
+        thread::spawn(move || send.send(announcement.wait().unwrap()));
+    }
+
+    let first = ended.recv_timeout(PATIENCE).expect("one is turned away");
+    assert!(!first.success());
 
     assert_eq!(
         hosts[0].record_of(&hosts[0]),
@@ -339,10 +316,7 @@ fn a_stalled_disk_holds_up_nothing_but_announcing() {
     let rollcall = hosts[1].ask("rollcall", &[]);
     assert!(rollcall.status.success(), "{rollcall:?}");
     running.stops();
-
-    for mut announcement in announcements {
-        announcement.wait().unwrap();
-    }
+    ended.recv_timeout(PATIENCE).expect("the other gives up");
 }
 
 #[test]
@@ -350,14 +324,16 @@ fn a_full_log_holds_up_nothing() {
     let dir = TempDir::new().unwrap();
     let hosts: [Host; 3] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
-    let (_reader, writer) = std::io::pipe().unwrap();
-    let mut filler = writer.try_clone().unwrap();
-    // This thread waits for good once the pipe is full.
-    thread::spawn(move || filler.write_all(&[b'.'; 1 << 20]));
-    thread::sleep(Duration::from_millis(300));
+    let (writer, _reader) = UnixStream::pair().unwrap();
+    // Nobody reads, so this ends once there is no room.
+    writer.set_nonblocking(true).unwrap();
+    while (&writer).write(&[b'.'; 1 << 10]).is_ok() {}
+    writer.set_nonblocking(false).unwrap();
 
     let mut daemon = hosts[0].daemon(&members);
-    let daemon = daemon.env("TOKIO_WORKER_THREADS", "1").stderr(writer);
+    let daemon = daemon
+        .env("TOKIO_WORKER_THREADS", "1")
+        .stderr(OwnedFd::from(writer));
     let running = Running::start(daemon);
     let _other = hosts[1].run(&members);
 
@@ -375,35 +351,4 @@ fn a_full_log_holds_up_nothing() {
     hosts[1].announce("news");
     hosts[0].eventually_knows(&hosts[1], "news");
     running.stops();
-}
-
-#[test]
-fn hosts_that_are_down_cost_a_line_each_and_hold_up_nobody() {
-    let dir = TempDir::new().unwrap();
-    let hosts: [Host; 7] = hosts(&dir);
-    let members = members(&dir, "members", &hosts.each_ref());
-    let log = dir.path().join("log");
-    let mut daemon = hosts[0].daemon(&members);
-    let _running = Running::start(daemon.stderr(fs::File::create(&log).unwrap()));
-    // One round of six hosts, and the time that the last one has to answer.
-    // In turn, they would take three times as long.
-    thread::sleep(Duration::from_secs(12));
-    let lines = |what: &str, about: &Host| {
-        let log = fs::read_to_string(&log).unwrap();
-        let wanted = |line: &&str| line.contains(what) && line.contains(about.id());
-        log.lines().filter(wanted).count()
-    };
-
-    for host in &hosts[1..] {
-        assert_eq!(lines("no sync with", host), 1);
-    }
-
-    let _back = hosts[1].run(&members);
-    eventually("the host is heard from", || {
-        (lines("syncing with", &hosts[1]) > 0).then_some(())
-    });
-    thread::sleep(Duration::from_secs(7));
-    // A host heard from again must have been lost first.
-    let heard = lines("syncing with", &hosts[1]);
-    assert!(heard <= lines("no sync with", &hosts[1]));
 }

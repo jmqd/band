@@ -6,13 +6,12 @@
 
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader},
     net::Ipv4Addr,
     ops::Deref,
     path::{Path, PathBuf},
-    process::{self, ChildStderr, Command, Stdio},
+    process::{self, Command},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -22,7 +21,7 @@ use tempfile::TempDir;
 
 use crate::{
     bands::{Description, Quality, description},
-    common::{self, Host, PATIENCE, Running},
+    common::{self, Host, Log, Running},
 };
 
 /// A network of its own, which goes when this is dropped.
@@ -171,39 +170,6 @@ impl Place for Region {
     }
 }
 
-/// What a daemon has logged so far, and a way to wait for more.
-#[derive(Default)]
-pub struct Log {
-    lines: Mutex<Vec<String>>,
-    grown: Condvar,
-}
-
-impl Log {
-    /// Takes in each line as soon as it is written, until the writer is gone.
-    fn follow(self: &Arc<Self>, output: ChildStderr) {
-        let log = self.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                log.lines.lock().expect("no panic").push(line);
-                log.grown.notify_all();
-            }
-        });
-    }
-
-    /// Waits until a line contains `text`.
-    pub fn until_says(&self, text: &str) {
-        let lines = self.lines.lock().expect("no panic");
-        let (lines, waited) = self
-            .grown
-            .wait_timeout_while(lines, PATIENCE, |lines| {
-                !lines.iter().any(|line| line.contains(text))
-            })
-            .expect("no panic");
-        drop(lines);
-        assert!(!waited.timed_out(), "no line ever said {text:?}");
-    }
-}
-
 /// A host, and what can happen to it.
 pub struct Machine {
     pub name: String,
@@ -248,10 +214,7 @@ impl Machine {
 
     /// Runs a daemon as any host, from this machine's address.
     pub fn run_as(&self, host: &Host, members: &Path, log: &Arc<Log>) -> Running {
-        let mut daemon = self.namespace.inside(&host.daemon(members));
-        let mut running = Running::start(daemon.stderr(Stdio::piped()));
-        log.follow(running.stderr());
-        running
+        Running::start_logged(&mut self.namespace.inside(&host.daemon(members)), log)
     }
 
     pub fn boot(&self) {
@@ -391,7 +354,7 @@ impl Drop for Lab {
         }
 
         for machine in self.machines() {
-            let lines = machine.log.lines.lock().expect("no panic");
+            let lines = machine.log.lines();
             let last = &lines[lines.len().saturating_sub(20)..];
             eprintln!(
                 "--- {}: {} {}\n{}",

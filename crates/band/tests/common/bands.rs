@@ -1,5 +1,7 @@
 //! The bands that `lab/bands.nix` describes, for the lab and the simulator.
 
+#![allow(dead_code, reason = "the lab and the simulator each use a part")]
+
 use std::{collections::BTreeMap, env, process::Command};
 
 use serde::Deserialize;
@@ -22,6 +24,16 @@ pub struct Quality {
     /// How much sooner or later than that something may arrive.
     pub jitter_ms: u32,
     pub loss_percent: u8,
+}
+
+impl Description {
+    /// So many hosts next to each other.
+    pub fn of(hosts: u16) -> Self {
+        Self {
+            hosts: BTreeMap::from([("home".to_owned(), hosts)]),
+            links: BTreeMap::new(),
+        }
+    }
 }
 
 /// Asks Nix, unless `BAND_LAB_BANDS` has its answer, as in a container that has

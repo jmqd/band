@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Output, Stdio},
     sync::{
-        Arc, LazyLock,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicU16, Ordering},
         mpsc,
     },
@@ -36,7 +36,53 @@ pub struct Host {
     pub line: String,
 }
 
+#[must_use = "dropping it kills the daemon"]
 pub struct Running(Child);
+
+/// What a daemon has logged so far, and a way to wait for more.
+#[derive(Default)]
+pub struct Log {
+    lines: Mutex<Vec<String>>,
+    grown: Condvar,
+}
+
+impl Log {
+    /// Takes in each line as soon as it is written, until the writer is gone.
+    fn follow(self: &Arc<Self>, output: ChildStderr) {
+        let log = self.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                log.lines.lock().expect("no panic").push(line);
+                log.grown.notify_all();
+            }
+        });
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().expect("no panic").clone()
+    }
+
+    pub fn count(&self, text: &str) -> usize {
+        let lines = self.lines();
+        lines.iter().filter(|line| line.contains(text)).count()
+    }
+
+    /// Waits until some line contains `text`.
+    pub fn until_says(&self, text: &str) {
+        self.until_says_times(text, 1);
+    }
+
+    pub fn until_says_times(&self, text: &str, times: usize) {
+        let lines = self.lines.lock().expect("no panic");
+        let said = |lines: &[String]| lines.iter().filter(|line| line.contains(text)).count();
+        let (lines, waited) = self
+            .grown
+            .wait_timeout_while(lines, PATIENCE, |lines| said(lines) < times)
+            .expect("no panic");
+        drop(lines);
+        assert!(!waited.timed_out(), "it never said {text:?} {times} times");
+    }
+}
 
 impl Drop for Running {
     /// Kills the daemon as a crash would, with no chance to clean up.
@@ -171,12 +217,11 @@ impl Running {
         running
     }
 
-    /// Its log, if it was started with a pipe for that.
-    pub fn stderr(&mut self) -> ChildStderr {
-        self.0
-            .stderr
-            .take()
-            .expect("stderr is piped, and taken once")
+    /// Starts a daemon whose log goes to `log`.
+    pub fn start_logged(daemon: &mut Command, log: &Arc<Log>) -> Self {
+        let mut running = Self::start(daemon.stderr(Stdio::piped()));
+        log.follow(running.0.stderr.take().expect("stderr is piped"));
+        running
     }
 
     /// Stops the process where it is, as when a virtual machine is paused.
@@ -296,6 +341,13 @@ impl Host {
         });
     }
 
+    /// Waits for a record as `record_of` returns it.
+    pub fn eventually_holds(&self, about: &Host, expected: &str) {
+        self.until(about, &format!("holds {expected:?} of"), |[.., record]| {
+            record == expected
+        });
+    }
+
     pub fn eventually_knows(&self, about: &Host, expected: &str) {
         self.until(about, &format!("learns {expected:?} of"), |[.., record]| {
             payload_in(record) == expected
@@ -315,19 +367,6 @@ fn payload_in(record: &str) -> &str {
     record
         .split_once(' ')
         .map_or(record, |(_, payload)| payload)
-}
-
-pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + PATIENCE;
-
-    loop {
-        if let Some(done) = attempt() {
-            return done;
-        }
-
-        assert!(Instant::now() < deadline, "gave up waiting until {what}");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Runs a command to its end, and fails if it does not get there in time.

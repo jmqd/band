@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use band::{
     daemon::{Daemon, Setup},
     members::{Member, Members},
@@ -41,8 +41,6 @@ use tokio::{
 };
 
 use crate::bands::{Description, Quality};
-
-const SYNC_EVERY: &str = "1";
 
 /// How long the hosts get to reach what a test waits for, by their own clocks.
 /// It costs next to nothing, so it is generous.
@@ -173,12 +171,21 @@ struct Knock {
 /// Where calls to a daemon go.
 #[derive(Clone)]
 struct Door {
+    /// Only members get in.
+    members: Arc<Members>,
     knocks: mpsc::UnboundedSender<Knock>,
     power: Arc<Switch<Power>>,
 }
 
+/// Whether a host hangs up on a call of this kind.
+type Refuses = Box<dyn FnMut(Protocol) -> bool + Send>;
+
 struct Network {
     paths: Arc<Switch<Paths>>,
+    /// Hosts that hang up on some calls.
+    refusals: Mutex<BTreeMap<usize, Refuses>>,
+    /// Every call that got through, from which host to which.
+    calls: Mutex<Vec<(usize, usize, Protocol)>>,
     /// One for each host that is on.
     doors: Mutex<BTreeMap<usize, Door>>,
     dice: Mutex<StdRng>,
@@ -316,6 +323,16 @@ impl Platform for Machine {
             return pending().await;
         };
 
+        lock(&self.network.calls).push((from, to, protocol));
+
+        let is_refused = lock(&self.network.refusals)
+            .get_mut(&to)
+            .is_some_and(|refuses| refuses(protocol));
+
+        if is_refused || door.members.get(&self.id).is_none() {
+            bail!("it hung up");
+        }
+
         let (send, far_receive) = self.network.pipe(from, to, self.power.clone());
         let (far_send, receive) = self.network.pipe(to, from, door.power);
         let (answered, is_answered) = oneshot::channel();
@@ -374,7 +391,9 @@ struct Running {
 /// A band, and everything that can happen to it. Hosts go by their numbers.
 pub struct Band {
     network: Arc<Network>,
-    members: Arc<Members>,
+    sync_every: Interval,
+    /// What each host's members file says.
+    members: Vec<Vec<Member>>,
     regions: BTreeMap<String, Place>,
     disks: Vec<Arc<Mutex<Option<Announcement>>>>,
     running: Vec<Option<Running>>,
@@ -389,9 +408,16 @@ fn seed_of(host: usize) -> [u8; 32] {
 }
 
 impl Band {
-    /// Starts every host. The keys are always the same, and `seed` decides all
-    /// that is left to chance.
+    /// Starts every host, each of which syncs once a second.
     pub fn start(description: &Description, seed: u64) -> Self {
+        let mut band = Self::off(description, "1", seed);
+        band.boot_all();
+        band
+    }
+
+    /// Lays out a band whose hosts are all off. The keys are always the same,
+    /// and `seed` decides all that is left to chance.
+    pub fn off(description: &Description, sync_every: &str, seed: u64) -> Self {
         let mut seeds = StdRng::seed_from_u64(seed);
         let mut paths = Paths::default();
         let (mut regions, mut names) = (BTreeMap::new(), vec![]);
@@ -420,10 +446,15 @@ impl Band {
             endpoint_id: SecretKey::from_bytes(&seed_of(n)).public(),
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, n as u16)),
         });
-        let mut band = Self {
-            members: Arc::new(Members::new(members).expect("every host is another")),
+        let members: Vec<_> = members.collect();
+
+        Self {
+            sync_every: sync_every.parse().expect("an interval"),
+            members: vec![members; names.len()],
             network: Arc::new(Network {
                 paths: Switch::new(paths),
+                refusals: Mutex::default(),
+                calls: Mutex::default(),
                 doors: Mutex::default(),
                 dice: Mutex::new(StdRng::from_rng(&mut seeds)),
                 names,
@@ -435,9 +466,17 @@ impl Band {
             disks: hosts.clone().map(|_| Arc::default()).collect(),
             running: hosts.clone().map(|_| None).collect(),
             seeds,
-        };
-        hosts.for_each(|host| band.boot(host));
-        band
+        }
+    }
+
+    pub fn boot_all(&mut self) {
+        self.hosts().for_each(|host| self.boot(host));
+    }
+
+    /// Takes `other` out of the members file that `host` starts with.
+    pub fn unlist(&mut self, host: usize, other: usize) {
+        let id = self.network.ids[other];
+        self.members[host].retain(|member| member.id != id);
     }
 
     pub fn hosts(&self) -> Place {
@@ -452,7 +491,10 @@ impl Band {
         assert!(self.running[host].is_none(), "it is on already");
         let power = Switch::new(Power::On);
         let (knocks, door) = mpsc::unbounded_channel();
+        let members = Members::new(self.members[host].iter().copied());
+        let members = Arc::new(members.expect("each host is another"));
         let door_to = Door {
+            members: members.clone(),
             knocks,
             power: power.clone(),
         };
@@ -469,9 +511,9 @@ impl Band {
         let beginning = self.network.beginning;
         let setup = Setup {
             working_key: WorkingKey::from_seed(&seed_of(host)),
-            members: self.members.clone(),
+            members,
             saved: lock(&self.disks[host]).clone(),
-            sync_every: SYNC_EVERY.parse::<Interval>().expect("an interval"),
+            sync_every: self.sync_every,
             clock: Box::new(move || {
                 WallTime::from_millis(BEGINNING + beginning.elapsed().as_millis() as u64)
             }),
@@ -551,6 +593,27 @@ impl Band {
         });
     }
 
+    /// Makes the host hang up on each call that `refuses` says it does.
+    pub fn refuse(&self, host: usize, refuses: impl FnMut(Protocol) -> bool + Send + 'static) {
+        lock(&self.network.refusals).insert(host, Box::new(refuses));
+    }
+
+    /// How many calls of this kind have got through from one host to any of
+    /// `to`, refused or not.
+    pub fn calls(&self, from: usize, to: &Place, kind: Protocol) -> usize {
+        let calls = lock(&self.network.calls);
+        let such = calls
+            .iter()
+            .filter(|(a, b, protocol)| *a == from && to.contains(b) && *protocol == kind);
+
+        such.count()
+    }
+
+    /// Lets the band go on for a while, by its own clock.
+    pub async fn pass(&self, time: Duration) {
+        sleep(time).await;
+    }
+
     /// Has the host announce something, and returns it as saved.
     pub fn announce(&self, host: usize, payload: &str) -> Announcement {
         self.network
@@ -591,6 +654,19 @@ impl Band {
         .await
     }
 
+    /// Lets the band go on for `time`, in which `host` must not see `about`
+    /// like that for even a moment.
+    pub async fn never_sees(&self, host: usize, about: usize, unwanted: Liveness, time: Duration) {
+        let id = self.network.ids[about];
+        let mut known = self.running(host).daemon.known().follow();
+        let seen =
+            known.wait_for(|registry| registry.member(&id).expect("a member").liveness == unwanted);
+        assert!(
+            timeout(time, seen).await.is_err(),
+            "it saw it as {unwanted}"
+        );
+    }
+
     /// `None` stands for a host that has never announced anything.
     pub async fn until_knows(&self, host: usize, about: usize, expected: Option<&Announcement>) {
         let (id, name) = (self.network.ids[about], &self.network.names[about]);
@@ -601,9 +677,24 @@ impl Band {
         .await;
     }
 
-    /// Everything that happened, and when.
+    pub fn name(&self, host: usize) -> &str {
+        &self.network.names[host]
+    }
+
+    /// Everything that happened, and when. Hosts go by their names there.
     pub fn log(&self) -> Vec<String> {
         lock(&self.network.log).clone()
+    }
+
+    /// How often `host` has logged something with `text` in it.
+    pub fn logged(&self, host: usize, text: &str) -> usize {
+        let host = format!(" {}: ", self.network.names[host]);
+        let log = lock(&self.network.log);
+        let such = log
+            .iter()
+            .filter(|line| line.contains(&host) && line.contains(text));
+
+        such.count()
     }
 }
 
