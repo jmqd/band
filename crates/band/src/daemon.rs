@@ -75,9 +75,11 @@ const LOG_TIMEOUT: Duration = Duration::from_millis(500);
 /// says so. In a burst, each is dated a millisecond after the last.
 const CLOCK_TOLERANCE: Duration = Duration::from_secs(60);
 
-/// How many quiet hosts to dial at the same moment. If many go quiet at once,
-/// dialing them all would make each too slow to answer in time.
-const MAX_CHECKS: usize = 32;
+/// How many quiet hosts to dial at the same moment. When hosts are too busy to
+/// answer in time, all look quiet, and dialing them makes them busier. With 32,
+/// a hundred daemons on 4 processors could keep each other from recovering. The
+/// price is that finding many dead hosts takes longer: 6 seconds for every 8.
+const MAX_CHECKS: usize = 8;
 
 /// How many hosts a line in the log names.
 const MAX_NAMED: usize = 10;
@@ -294,13 +296,22 @@ impl Daemon {
     /// whose signs of life are only slow to get here.
     async fn check(self: Arc<Self>, peer: Member) {
         let _slot = self.checks.acquire().await;
+        let mut failure = None;
 
         // On a bad network a single ping can fail by chance.
-        if self.ping(&peer).await.is_ok() {
-            return;
+        for _ in 0..2 {
+            // The peer may have been heard of while this waited.
+            if !lock(&self.registry).is_quiet(&peer.id) {
+                return;
+            }
+
+            match self.ping(&peer).await {
+                Ok(_) => return,
+                Err(e) => failure = Some(e),
+            }
         }
 
-        if let Err(e) = self.ping(&peer).await {
+        if let Some(e) = failure {
             lock(&self.registry).unanswered(&peer.id);
             log(format_args!("{} does not answer: {e:#}", peer.id));
         }

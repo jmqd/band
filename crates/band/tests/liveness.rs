@@ -247,7 +247,7 @@ async fn a_host_that_misses_one_ping_of_two_is_alive() {
 #[test]
 fn many_quiet_hosts_are_not_dialed_all_at_once() {
     let dir = TempDir::new().unwrap();
-    let hosts: [Host; 41] = hosts(&dir);
+    let hosts: [Host; 21] = hosts(&dir);
     let members = members(&dir, "members", &hosts.each_ref());
     let _observer = Running::start(&mut hosts[0].daemon_every("0.1", &members));
     let silent = || {
@@ -255,8 +255,8 @@ fn many_quiet_hosts_are_not_dialed_all_at_once() {
         common::stdout(&output).matches(" silent ").count()
     };
     let first = eventually("some are silent", || Some(silent()).filter(|n| *n > 0));
-    assert!(first < 40, "all were dialed together");
-    eventually("all are silent", || (silent() == 40).then_some(()));
+    assert!(first < 20, "all were dialed together");
+    eventually("all are silent", || (silent() == 20).then_some(()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

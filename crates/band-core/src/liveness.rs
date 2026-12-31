@@ -86,6 +86,11 @@ impl Detector {
         dial
     }
 
+    /// Whether the host has shown nothing since `tick` said to dial it.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.dialed
+    }
+
     /// The host did not answer when dialed. A sign of life that came in
     /// meanwhile counts for more.
     pub(crate) fn unanswered(&mut self) {

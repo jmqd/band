@@ -239,6 +239,14 @@ impl Registry {
         }
     }
 
+    /// Whether `id` has shown nothing since [`tick`](Self::tick) said that it
+    /// was time to dial it. If it has, there is no more need to.
+    pub fn is_quiet(&self, id: &HostId) -> bool {
+        self.members
+            .get(id)
+            .is_some_and(|member| member.detector.is_quiet())
+    }
+
     /// Notes that `id` did not answer when dialed.
     pub fn unanswered(&mut self, id: &HostId) {
         if let Some(member) = self.members.get_mut(id) {

@@ -259,6 +259,23 @@ fn a_host_was_last_heard_when_it_last_gave_proof_of_life() {
     assert_eq!(heard(&registry), Some(at(15)));
 }
 
+/// It may have to wait for others to be dialed first.
+#[test]
+fn a_host_heard_of_since_it_went_quiet_need_not_be_dialed() {
+    let mut registry = empty();
+    let mut host = Host::start(0, 1);
+    host.beat(1);
+    tell(&host.registry, &mut registry);
+    tell(&host.registry, &mut registry);
+    assert!(!registry.is_quiet(&id(0)), "not for long enough");
+    assert!(quiet_for(&mut registry, QUIET_LIMIT).contains(&id(0)));
+    assert!(registry.is_quiet(&id(0)));
+
+    host.beat(1);
+    tell(&host.registry, &mut registry);
+    assert!(!registry.is_quiet(&id(0)));
+}
+
 #[test]
 fn nothing_is_known_of_a_host_that_is_not_a_member() {
     let stranger = WorkingKey::from_seed(&[99; 32]).id();
