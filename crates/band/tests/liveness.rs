@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::Result;
-use band::sync::{self, exchange, lock};
+use band::sync::{self, exchange, hear_news, lock};
 use band_core::{
     identity::HostId,
     liveness::Liveness,
@@ -145,42 +145,57 @@ fn a_host_that_restarts_opens_a_later_session_at_once() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Sync,
+    News,
+    Ping,
+}
+
+impl Call {
+    fn of(connection: &Connection) -> Self {
+        match connection.alpn() {
+            sync::ALPN => Self::Sync,
+            sync::NEWS_ALPN => Self::News,
+            _ => Self::Ping,
+        }
+    }
+}
+
 /// Answers calls to a host in its place, and counts them.
 struct StandIn {
-    syncs: Arc<AtomicUsize>,
+    /// How many calls of each kind have come, in the order of `Call`.
+    calls: Arc<[AtomicUsize; 3]>,
     /// What it has learned about its one caller.
     registry: Arc<Mutex<Registry>>,
 }
 
 impl StandIn {
-    /// Hangs up on each call that `serves` rejects, given whether it is a sync
-    /// and how many calls of its kind came before.
+    /// Hangs up on each call that `serves` rejects, given its kind and how many
+    /// of that kind came before.
     async fn start(
         host: &Host,
         caller: &Host,
-        serves: impl Fn(bool, usize) -> bool + Send + 'static,
+        serves: impl Fn(Call, usize) -> bool + Send + 'static,
     ) -> Self {
         let endpoint = host.endpoint().await;
         let caller: HostId = caller.id().parse().expect("a host ID");
-        let syncs = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new([const { AtomicUsize::new(0) }; 3]);
         let registry = Arc::new(Mutex::new(Registry::new([caller])));
         let stand_in = Self {
-            syncs: syncs.clone(),
+            calls: calls.clone(),
             registry: registry.clone(),
         };
 
         tokio::spawn(async move {
-            let pings = AtomicUsize::new(0);
-
             while let Some(incoming) = endpoint.accept().await {
                 let Ok(connection) = incoming.await else {
                     continue;
                 };
 
-                let is_sync = connection.alpn() == sync::ALPN;
-                let calls = if is_sync { &syncs } else { &pings };
+                let call = Call::of(&connection);
 
-                if serves(is_sync, calls.fetch_add(1, Ordering::Relaxed)) {
+                if serves(call, calls[call as usize].fetch_add(1, Ordering::Relaxed)) {
                     tokio::spawn(serve(connection, registry.clone(), caller));
                 } else {
                     connection.close(0u32.into(), b"not now");
@@ -191,8 +206,8 @@ impl StandIn {
         stand_in
     }
 
-    fn syncs(&self) -> usize {
-        self.syncs.load(Ordering::Relaxed)
+    fn count(&self, call: Call) -> usize {
+        self.calls[call as usize].load(Ordering::Relaxed)
     }
 
     fn verdict_on(&self, caller: &HostId) -> Liveness {
@@ -208,11 +223,13 @@ async fn serve(
 ) -> Result<()> {
     let (mut send, mut receive) = connection.accept_bi().await?;
 
-    if connection.alpn() == sync::ALPN {
-        exchange(&registry, &caller, &mut send, &mut receive).await?;
-    } else {
-        receive.read_exact(&mut [0; PING.len()]).await?;
-        send.write_all(&PONG).await?;
+    match Call::of(&connection) {
+        Call::Sync => drop(exchange(&registry, &caller, &mut send, &mut receive).await?),
+        Call::News => drop(hear_news(&registry, &caller, &mut send, &mut receive).await?),
+        Call::Ping => {
+            receive.read_exact(&mut [0; PING.len()]).await?;
+            send.write_all(&PONG).await?;
+        }
     }
 
     send.finish()?;
@@ -226,7 +243,8 @@ async fn a_host_that_misses_one_ping_of_two_is_alive() {
     let dir = TempDir::new().unwrap();
     let [observer, flaky]: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &[&observer, &flaky]);
-    let _flaky = StandIn::start(&flaky, &observer, |is_sync, nth| !is_sync && nth % 2 == 1).await;
+    let answers = |call, nth| call == Call::Ping && nth % 2 == 1;
+    let _flaky = StandIn::start(&flaky, &observer, answers).await;
     let _observer = Running::start(&mut observer.daemon_every("0.2", &members));
 
     eventually("the host is seen as alive", || {
@@ -264,15 +282,39 @@ async fn news_that_reached_nobody_is_told_again_and_then_no_more() {
     let dir = TempDir::new().unwrap();
     let [teller, busy]: [Host; 2] = hosts(&dir);
     let members = members(&dir, "members", &[&teller, &busy]);
-    let peer = StandIn::start(&busy, &teller, |is_sync, nth| !is_sync || nth > 0).await;
+    // The first call of each kind fails, and so does each piece of news until
+    // the busy host is ready for it.
+    let ready = Arc::new(AtomicBool::new(false));
+    let is_ready = ready.clone();
+    let answers = move |call, nth| match call {
+        Call::Sync => nth > 0,
+        Call::News => is_ready.load(Ordering::Relaxed),
+        Call::Ping => true,
+    };
+    let peer = StandIn::start(&busy, &teller, answers).await;
     let _teller = Running::start(&mut teller.daemon_every(NEVER, &members));
 
     let id: HostId = teller.id().parse().unwrap();
-    eventually("the news arrives", || {
+    eventually("the host makes itself known", || {
         (peer.verdict_on(&id) == Liveness::Alive).then_some(())
     });
+    teller.announce("hear, hear");
+    let tried = peer.count(Call::News);
+    eventually("it tries more than once", || {
+        (peer.count(Call::News) > tried + 1).then_some(())
+    });
+    ready.store(true, Ordering::Relaxed);
+    eventually("the news arrives", || {
+        let registry = lock(&peer.registry);
+        registry.announcement(&id).map(|_| ())
+    });
+    let told = peer.count(Call::News);
     thread::sleep(Duration::from_secs(5));
-    assert!(peer.syncs() <= 3, "{} syncs", peer.syncs());
+    // One more may have been on its way.
+    let since = peer.count(Call::News) - told;
+    assert!(since <= 1, "told {since} times more");
+    // The first one failed, and the second one brought it up to date.
+    assert_eq!(peer.count(Call::Sync), 2);
 }
 
 /// However large the band, a host starts one sync in each interval.
@@ -288,7 +330,12 @@ async fn an_idle_host_syncs_with_one_other_at_a_time() {
         peers.push(StandIn::start(other, idle, |_, _| true).await);
     }
 
-    let syncs = || peers.iter().map(StandIn::syncs).sum::<usize>();
+    let syncs = || {
+        peers
+            .iter()
+            .map(|peer| peer.count(Call::Sync))
+            .sum::<usize>()
+    };
     let _idle = Running::start(&mut idle.daemon_every("0.5", &members));
     // Until the news of its start is out.
     thread::sleep(Duration::from_secs(3));

@@ -1,13 +1,22 @@
 //! Brings two registries level over one stream.
 //!
-//! Both ends run the same code. Each sends its digest, reads the other's, and
-//! then sends the records that the other lacks. The digests also carry every
-//! host's latest heartbeat. Every message is a frame: a 4-byte big-endian
-//! length, then that many bytes. An empty frame ends the records.
+//! In a sync, both ends run the same code. Each sends a summary of what it
+//! holds. Mostly both hold the same records, and then each sends the links of
+//! the heartbeats that the other lacks, which ends it. Otherwise each sends its
+//! digest, and then the records that the other lacks. The digests also carry
+//! every host's latest heartbeat.
 //!
-//! Version 2 promises records in the formats that `band_core` knows. A new
-//! format needs a new version, so that hosts which cannot read it are never
-//! sent it.
+//! News goes to other hosts by itself. One end sends the part of its digest
+//! that is about the hosts concerned, the other answers with the same part of
+//! its own, and then each sends the records of these hosts that the other
+//! lacks.
+//!
+//! Every message is a frame: a 4-byte big-endian length, then that many bytes.
+//! An empty frame ends the records.
+//!
+//! These versions promise records in the formats that `band_core` knows. A new
+//! format needs new versions, so that hosts which cannot read it are never sent
+//! it.
 
 use std::{
     collections::BTreeSet,
@@ -22,6 +31,7 @@ use band_core::{
     identity::HostId,
     record::Record,
     registry::{Merged, Registry},
+    summary::{ClaimedSummary, SameRecords, Summary},
 };
 use rand::seq::SliceRandom;
 use tokio::{
@@ -29,8 +39,9 @@ use tokio::{
     try_join,
 };
 
-/// Names this protocol and its version when a connection opens.
-pub const ALPN: &[u8] = b"band/sync/2";
+/// Name each protocol and its version when a connection opens.
+pub const ALPN: &[u8] = b"band/sync/3";
+pub const NEWS_ALPN: &[u8] = b"band/news/0";
 
 /// The largest band that may sync. Every sync carries a digest of the whole
 /// band each way, so a larger one needs another way to compare.
@@ -50,14 +61,87 @@ pub async fn exchange(
 ) -> Result<BTreeSet<HostId>> {
     // Each step sends and receives at once. If both ends sent first, both
     // could fill the stream and wait forever for the other to read.
-    let ours = lock(registry).digest().encode();
+    let ours = lock(registry).digest();
+    let summary = Summary::of(&ours);
+    let encoded = summary.encode();
     let ((), theirs) = try_join!(
-        write_frame(&mut send, &ours),
+        write_frame(&mut send, &encoded),
+        read_frame(&mut receive, ClaimedSummary::max_len(MAX_MEMBERS)),
+    )?;
+    let theirs = ClaimedSummary::decode(&theirs)?;
+
+    if let Some(same) = summary.same_records(&theirs) {
+        let links = same.links_to_give();
+        let ((), links) = try_join!(
+            write_frame(&mut send, &links),
+            read_frame(&mut receive, SameRecords::max_len(MAX_MEMBERS)),
+        )?;
+
+        for (id, heartbeat) in same.read_links(&links)? {
+            lock(registry).hear(&id, &heartbeat, now());
+        }
+
+        lock(registry).answered(peer, now());
+        return Ok(BTreeSet::new());
+    }
+
+    let encoded = ours.encode();
+    let ((), theirs) = try_join!(
+        write_frame(&mut send, &encoded),
         read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)),
     )?;
     let theirs = Digest::decode(&theirs)?;
     hear(registry, &theirs);
-    let mut missing = lock(registry).missing_from(&theirs);
+    let missing = lock(registry).missing_from(&theirs);
+    trade(registry, peer, &theirs, missing, send, receive).await
+}
+
+/// Tells `peer` the news about `authors`, and learns what it knows of them
+/// itself. Leaves out those of whom this host holds nothing. Returns like
+/// [`exchange`].
+pub async fn tell_news(
+    registry: &Mutex<Registry>,
+    peer: &HostId,
+    authors: &BTreeSet<HostId>,
+    mut send: impl AsyncWrite + Unpin,
+    mut receive: impl AsyncRead + Unpin,
+) -> Result<BTreeSet<HostId>> {
+    let ours = lock(registry).digest_about(authors).encode();
+    write_frame(&mut send, &ours).await?;
+    let theirs = read_frame(&mut receive, Digest::max_len(authors.len())).await?;
+    let theirs = Digest::decode(&theirs)?;
+    hear(registry, &theirs);
+    let missing = lock(registry).missing_about(authors, &theirs);
+    trade(registry, peer, &theirs, missing, send, receive).await
+}
+
+/// The other end of [`tell_news`].
+pub async fn hear_news(
+    registry: &Mutex<Registry>,
+    peer: &HostId,
+    mut send: impl AsyncWrite + Unpin,
+    mut receive: impl AsyncRead + Unpin,
+) -> Result<BTreeSet<HostId>> {
+    let theirs = read_frame(&mut receive, Digest::max_len(MAX_MEMBERS)).await?;
+    let theirs = Digest::decode(&theirs)?;
+    let authors = theirs.authors();
+    let ours = lock(registry).digest_about(&authors).encode();
+    write_frame(&mut send, &ours).await?;
+    hear(registry, &theirs);
+    let missing = lock(registry).missing_about(&authors, &theirs);
+    trade(registry, peer, &theirs, missing, send, receive).await
+}
+
+/// The end of any exchange of digests: gives the records that are `missing` at
+/// the other end, which sent `theirs`, and takes those that are missing here.
+async fn trade(
+    registry: &Mutex<Registry>,
+    peer: &HostId,
+    theirs: &Digest,
+    mut missing: Vec<Record>,
+    mut send: impl AsyncWrite + Unpin,
+    mut receive: impl AsyncRead + Unpin,
+) -> Result<BTreeSet<HostId>> {
     // A host that has just started asks many others at once. In a fixed order
     // they would all send it the same records first.
     missing.shuffle(&mut rand::rng());
@@ -77,7 +161,7 @@ pub async fn exchange(
 
             if frame.is_empty() {
                 // The heartbeats of sessions that have only now arrived.
-                hear(registry, &theirs);
+                hear(registry, theirs);
                 return Ok(strangers);
             }
 

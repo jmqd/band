@@ -148,6 +148,13 @@ therefore replaces no announcement, whatever its disk went back to. -/
 theorem Registry.merge_elsewhere {a : Host} (h : a ≠ r.author) : g.merge hash r a = g a := by
   simp [Registry.merge, h]
 
+theorem Registry.mergeAll_elsewhere {a : Host} (h : ∀ r, r ∈ rs → a ≠ r.author) :
+    g.mergeAll hash rs a = g a := by
+  induction rs generalizing g with
+  | nil => rfl
+  | cons r _ ih =>
+    exact (ih fun q hq => h q (.tail _ hq)).trans (merge_elsewhere hash (h r (.head _)))
+
 theorem Registry.mergeAll_grows (a : Host) :
     AtMost (g.digest hash a) ((g.mergeAll hash rs).digest hash a) := by
   induction rs generalizing g with
@@ -201,12 +208,14 @@ def Registry.Sent (g : Registry Host Payload) (d : Host → Option Version) : Pr
   ∀ a, AtMost (d a) (g.digest hash a)
 
 /-- **A complete sync loses nothing.** A host that merges what another says it
-is missing ends up holding, for every member, at least what the other holds.
-That is so even if its digest was out of date by then, because other syncs were
-running. -/
+is missing ends up holding, for every member that the sync is about, at least
+what the other holds. That is so even if its digest was out of date by then,
+because other syncs were running.
+
+News is a sync that is about only some of the members. -/
 theorem Registry.sync_complete {f : Registry Host Payload} {members : List Host}
     {d : Host → Option Version} (sent : g.Sent hash d)
-    (filed : f.Filed) (all : ∀ a, f a ≠ none → a ∈ members) (a : Host) :
+    (filed : f.Filed) (a : Host) (about : f a ≠ none → a ∈ members) :
     AtMost (f.digest hash a)
       ((g.mergeAll hash (f.missingFrom hash members d)).digest hash a) := by
   cases held : f a with
@@ -217,7 +226,7 @@ theorem Registry.sync_complete {f : Registry Host Payload} {members : List Host}
     rw [e]
     by_cases c : Less (d r.author) (some (r.version hash))
     · have : r ∈ f.missingFrom hash members d := by
-        refine List.mem_filterMap.2 ⟨a, all a (by simp [held]), ?_⟩
+        refine List.mem_filterMap.2 ⟨a, about (by simp [held]), ?_⟩
         simp [held, Option.filter, c]
       have := mergeAll_takes hash (g := g) this
       rwa [own] at this
@@ -466,19 +475,19 @@ def Registry.learn (hash : Payload → Nat) (members : List Host) (y x : Registr
     (d : Host → Option Version) : Registry Host Payload :=
   y.mergeAll hash (x.missingFrom hash members d)
 
-/-- **A complete sync levels both hosts**, whatever has happened to them
-before. In particular it does so after one of them was restored from an old
-backup and gave a timestamp to a second record. -/
-theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
+/-- **A complete sync levels both hosts** on every member that it is about,
+whatever has happened to them before. In particular it does so after one of
+them was restored from an old backup and gave a timestamp to a second record. -/
+theorem Registry.sync_levels {members : List Host} {a : Host} (about : a ∈ members)
     {x y : Registry Host Payload} (fx : x.Filed) (fy : y.Filed)
-    {dx dy : Host → Option Version} (sx : x.Sent hash dx) (sy : y.Sent hash dy) (a : Host) :
+    {dx dy : Host → Option Version} (sx : x.Sent hash dx) (sy : y.Sent hash dy) :
     (x.learn hash members y dx).digest hash a = (y.learn hash members x dy).digest hash a := by
   have half : ∀ {x y : Registry Host Payload} {dx dy : Host → Option Version},
       x.Filed → y.Filed → y.Sent hash dy →
       AtMost ((x.learn hash members y dx).digest hash a)
         ((y.learn hash members x dy).digest hash a) := by
     intro x y dx dy fx fy sy
-    have gives := sync_complete hash sy fx (fun a _ => all a) a
+    have gives := sync_complete hash sy fx a fun _ => about
     cases held : x.learn hash members y dx a with
     | none => simp [Registry.digest, held, AtMost, Less]
     | some r =>
@@ -495,6 +504,19 @@ theorem Registry.sync_levels {members : List Host} (all : ∀ a, a ∈ members)
         have : y.digest hash r.author = some (r.version hash) := by simp [Registry.digest, h]
         rwa [this] at grows
   exact (half fx fy sy).antisymm (half fy fx sx)
+
+/-- **News touches nothing but what it is about.** -/
+theorem Registry.learn_elsewhere {members : List Host} {a : Host} (other : a ∉ members)
+    {x y : Registry Host Payload} (fx : x.Filed) {d : Host → Option Version} :
+    y.learn hash members x d a = y a := by
+  refine mergeAll_elsewhere hash fun r hr e => other ?_
+  obtain ⟨c, hc, h⟩ := List.mem_filterMap.1 hr
+  cases held : x c with
+  | none => simp [held] at h
+  | some q =>
+    simp [held, Option.filter] at h
+    rw [e, ← h.2, fx c q held]
+    exact hc
 
 /-- A band where nobody announces anything or crashes. `knows h a` says that
 news of `a` has had a way to reach `h`: a chain of complete syncs that starts
@@ -566,7 +588,7 @@ theorem Quiet.agreement {members : List Host} (all : ∀ a, a ∈ members)
         · exact .refl _
       · rw [ite_eq_left rfl]
         exact (before x a k).trans
-          (Registry.sync_complete hash sent (se.filed x) (fun a _ => all a) a)
+          (Registry.sync_complete hash sent (se.filed x) a fun _ => all a)
   obtain ⟨sc, disk, _, main⟩ := main
   refine AtMost.antisymm ?_ (main h a k)
   cases held : c.registry h a with
@@ -707,6 +729,12 @@ theorem hear_takes {held : Option Heartbeat} {q : Heartbeat}
       rintro (less | same)
       · exact session less
       · exact c same
+
+/-- **A summary is enough.** Two hosts that hold the same sessions tell each
+other only of heartbeats with a higher count. The rest would change nothing. -/
+theorem hear_skips {p q : Heartbeat} (known : q.count ≤ p.count) : hear (some p) q = some p := by
+  have : ¬ (p.session = q.session ∧ p.count < q.count) := fun h => by omega
+  simp only [hear, ite_eq_right this]
 
 /-- A host that held `before` has since taken in `n` signs of life, each later
 than the one before it, out of all those `sent`. -/

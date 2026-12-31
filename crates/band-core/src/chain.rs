@@ -11,10 +11,14 @@
 
 use crate::{hash::Sha256, wire};
 
-/// How many links follow an anchor. A host that has never seen a chain must
-/// hash its link up to this many times, so a longer chain saves signatures and
-/// costs hosts that start.
-pub const CHAIN_LEN: u16 = 1024;
+/// How many links follow an anchor, which is enough for 5.7 days at one beat
+/// every 30 seconds.
+///
+/// A host that has never seen a chain must hash its link up to this many times,
+/// so a longer one costs hosts that start. A shorter one makes hosts sign new
+/// sessions more often, and until such a record has reached everyone, hosts
+/// that sync do not hold the same ones and must send more.
+pub const CHAIN_LEN: u16 = 16_384;
 
 /// Random bytes that start one chain. Two chains from the same secret would let
 /// others foretell the links of the second, so making a chain uses it up:
@@ -110,13 +114,24 @@ impl From<Link> for ClaimedLink {
 }
 
 impl ClaimedLink {
+    pub(crate) const fn new(place: u16, hash: [u8; Sha256::LEN]) -> Self {
+        Self(Link {
+            place,
+            hash: Sha256::from_bytes(hash),
+        })
+    }
+
+    pub(crate) const fn place(&self) -> u16 {
+        self.0.place
+    }
+
+    pub(crate) const fn hash(&self) -> &[u8; Sha256::LEN] {
+        self.0.hash.as_bytes()
+    }
+
     pub(crate) fn from_bytes(bytes: &[u8; Link::LEN]) -> Self {
         let (place, hash) = wire::split(bytes);
-
-        Self(Link {
-            place: u16::from_be_bytes(*place),
-            hash: Sha256::from_bytes(*hash),
-        })
+        Self::new(u16::from_be_bytes(*place), *hash)
     }
 
     pub(crate) fn to_bytes(self) -> [u8; Link::LEN] {

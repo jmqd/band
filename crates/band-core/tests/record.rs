@@ -99,7 +99,7 @@ fn a_genuine_signature_does_not_excuse_what_it_signs() {
 
     let open = |millis: u32, rest: &[u8]| {
         let opening = [&[9; 32][..], &millis.to_be_bytes(), rest].concat();
-        Record::decode(sign_anything("band/session/0 ML-DSA-87\n", &opening))
+        Record::decode(sign_anything("band/session/1 ML-DSA-87\n", &opening))
     };
 
     for millis in [100, 3_600_000] {
@@ -116,7 +116,7 @@ fn a_genuine_signature_does_not_excuse_what_it_signs() {
 
 #[test]
 fn a_session_is_no_announcement() {
-    let session = include_bytes!("session-0.bin");
+    let session = include_bytes!("session-1.bin");
     let refused = Announcement::decode(&session[..]).unwrap_err();
     assert_eq!(refused, RecordError::NotAnAnnouncement);
 }

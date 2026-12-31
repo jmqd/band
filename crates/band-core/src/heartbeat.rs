@@ -7,6 +7,7 @@
 
 use crate::{
     chain::{ClaimedLink, Link},
+    hash::Sha256,
     record::Session,
     version::Version,
     wire,
@@ -82,6 +83,23 @@ impl ClaimedHeartbeat {
 
     pub(crate) fn session(&self) -> Version {
         self.session
+    }
+
+    /// How many links of its session have been revealed, this one included.
+    pub(crate) fn count(&self) -> u16 {
+        self.link.place()
+    }
+
+    pub(crate) fn link_hash(&self) -> &[u8; Sha256::LEN] {
+        self.link.hash()
+    }
+
+    /// The claim that `hash` is link number `count` of the same session.
+    pub(crate) fn in_same_session(&self, count: u16, hash: [u8; Sha256::LEN]) -> Self {
+        Self {
+            session: self.session,
+            link: ClaimedLink::new(count, hash),
+        }
     }
 
     pub(crate) fn from_bytes(bytes: &[u8; Self::LEN]) -> Self {

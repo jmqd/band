@@ -13,12 +13,13 @@ use band_core::{
     ping,
     record::{Announcement, Record},
     registry::{Merged, Registry},
+    summary::Summary,
 };
 
 /// Signed once and kept, because signing again gives other bytes.
 const ANNOUNCEMENT: &[u8] = include_bytes!("announcement-0.bin");
 /// Opened by the same host with the secret `[9; 32]`, to beat every 30 s.
-const SESSION: &[u8] = include_bytes!("session-0.bin");
+const SESSION: &[u8] = include_bytes!("session-1.bin");
 const AUTHOR: &str = "22f82df09f1c26792f2da878c71a859147393f355020d6c8ae280209725c066a";
 const TIME: u64 = 0x0102_0304_0506_0708;
 
@@ -38,7 +39,7 @@ fn an_announcement_in_format_0_can_still_be_read() {
 
 /// Python's hashlib gave every hash here.
 #[test]
-fn a_session_in_format_0_can_still_be_read() {
+fn a_session_in_format_1_can_still_be_read() {
     let Record::Session(session) = Record::decode(SESSION).unwrap() else {
         panic!("not a session");
     };
@@ -49,8 +50,8 @@ fn a_session_in_format_0_can_still_be_read() {
 
     let mut registry = Registry::new([session.author()]);
     registry.merge(session, WallTime::from_millis(TIME));
-    let sha256_of_opening = "289d66b111e2014786bca7851935d5ebf868436ab701efadb08dc32f1335423f";
-    let anchor = "771a85829b2148c912880ee6edf2bcd62e6617b478524ef346b911ab1da83b45";
+    let sha256_of_opening = "28f73d76b30dba2f8a9fef36190ab070a212bd1c55f7a09746c7f89ce421bbb8";
+    let anchor = "4092a121c46d320d9b09c123e841a884b600f2420e201d1b2a28eddbe68c86b7";
     let session_only = format!(
         "{AUTHOR}{:080}{TIME:016x}{sha256_of_opening}0000{anchor}",
         0
@@ -58,8 +59,9 @@ fn a_session_in_format_0_can_still_be_read() {
     assert_eq!(hex(&registry.digest().encode()), session_only);
 }
 
+/// Python's hashlib gave every hash here too.
 #[test]
-fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
+fn a_digest_and_its_summary_keep_their_layout() {
     let announcement = Announcement::decode(ANNOUNCEMENT).unwrap();
     let session = Record::decode(SESSION).unwrap();
     let author = announcement.author();
@@ -84,14 +86,19 @@ fn a_digest_lists_an_id_two_versions_and_a_heartbeat() {
         heart.beat(&mut registry, now, secret(0));
     }
 
-    let sha256_of_opening = "289d66b111e2014786bca7851935d5ebf868436ab701efadb08dc32f1335423f";
-    let third_link = "9609b4b9cbf27924e26726af4fe8338eb1a73377b6e69c06c34f494cbf72ff4b";
+    let sha256_of_opening = "28f73d76b30dba2f8a9fef36190ab070a212bd1c55f7a09746c7f89ce421bbb8";
+    let third_link = "16993c5d49ffe1296d5b7fa401d8974ae91f7a77d065623abb0de8259b73e5b5";
     assert_eq!(
         hex(&registry.digest().encode()),
         format!(
             "{AUTHOR}{TIME:016x}{sha256_of_up}{TIME:016x}{sha256_of_opening}{:04x}{third_link}",
             3
         )
+    );
+    let sha256_of_records = "b98c00edfbf4f34d6030d2fa6b655f210c291aadf8d4d3f968fdcf0e8d1c220f";
+    assert_eq!(
+        hex(&Summary::of(&registry.digest()).encode()),
+        format!("{sha256_of_records}{:04x}", 3)
     );
 }
 

@@ -1,9 +1,12 @@
 //! What signs of life promise: nobody can fake one, a host that dies does not
 //! look alive for long, and one that is up is not called silent.
 
-use std::sync::{
-    Arc, LazyLock,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use band_core::{
@@ -373,7 +376,9 @@ fn only_announcements_and_hosts_that_come_or_go_are_news() {
     let mut registry = empty();
     let mut is_news = |change: &dyn Fn(&mut Registry)| {
         change(&mut registry);
-        registry.take_news()
+        let news = registry.take_news();
+        assert!(news.is_empty() || news == BTreeSet::from([id(0)]));
+        !news.is_empty()
     };
 
     let up = announcement(&KEYS[0], "up");

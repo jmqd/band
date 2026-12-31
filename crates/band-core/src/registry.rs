@@ -10,7 +10,8 @@
 //! [`Registry::merge`] keeps the newer of two records of the same kind, and
 //! [`Registry::hear`] keeps the later of two heartbeats. Two hosts sync by
 //! swapping a [`Digest`] each, merging what [`Registry::missing_from`] says the
-//! other lacks, and hearing the heartbeats in the other's digest.
+//! other lacks, and hearing the heartbeats in the other's digest. News is the
+//! same between two hosts, but only about the authors it concerns.
 //!
 //! # Guarantees
 //!
@@ -31,7 +32,10 @@
 //! members, that signatures hold and that nobody can invert a hash. The model
 //! takes those for granted.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use crate::{
     clock::WallTime,
@@ -46,7 +50,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Registry {
     members: BTreeMap<HostId, Member>,
-    news: bool,
+    /// Those of whom something came in that other hosts should hear of at once.
+    news: BTreeSet<HostId>,
 }
 
 /// What became of a record that a registry was given.
@@ -151,7 +156,7 @@ impl Registry {
                 .into_iter()
                 .map(|id| (id, Member::default()))
                 .collect(),
-            news: false,
+            news: BTreeSet::new(),
         }
     }
 
@@ -162,8 +167,9 @@ impl Registry {
     /// long ago the author was last known to be up.
     pub fn merge(&mut self, record: impl Into<Record>, now: WallTime) -> Merged {
         let record = record.into();
+        let author = record.author();
 
-        let Some(member) = self.members.get_mut(&record.author()) else {
+        let Some(member) = self.members.get_mut(&author) else {
             return Merged::NotAMember;
         };
 
@@ -173,7 +179,7 @@ impl Registry {
                     return Merged::NotNewer;
                 }
 
-                self.news = true;
+                self.news.insert(author);
                 member.announcement = Some(announcement);
             }
             Record::Session(record) => {
@@ -185,7 +191,9 @@ impl Registry {
 
                 // A host known to be up has only renewed its session, and
                 // that can wait for the next regular sync.
-                self.news |= member.liveness() != Liveness::Alive;
+                if member.liveness() != Liveness::Alive {
+                    self.news.insert(author);
+                }
 
                 // A first session may be long over. One that replaces another
                 // shows that the host was up since.
@@ -222,11 +230,17 @@ impl Registry {
         // the host may have died since. A later one shows that it went on.
         if !session.latest.is_start() {
             // It was cut off or frozen, and is back without a restart.
-            self.news |= member.detector.verdict() == Liveness::Silent;
+            if member.detector.verdict() == Liveness::Silent {
+                self.news.insert(*id);
+            }
+
             member.detector.alive(now);
         }
 
-        self.news |= heartbeat.is_farewell();
+        if heartbeat.is_farewell() {
+            self.news.insert(*id);
+        }
+
         session.latest = heartbeat;
     }
 
@@ -272,10 +286,10 @@ impl Registry {
         quiet
     }
 
-    /// Returns whether anything has come in since the last call that other
-    /// hosts should hear of at once: a new announcement, or a host that comes
-    /// or goes.
-    pub fn take_news(&mut self) -> bool {
+    /// Returns the hosts of whom something has come in since the last call that
+    /// others should hear of at once: a new announcement, or that they come or
+    /// go.
+    pub fn take_news(&mut self) -> BTreeSet<HostId> {
         std::mem::take(&mut self.news)
     }
 
@@ -306,6 +320,24 @@ impl Registry {
 
     pub fn digest(&self) -> Digest {
         Digest::new(self.members.iter().map(|(id, member)| (*id, member.held())))
+    }
+
+    /// The part of the digest that is about `authors`.
+    pub fn digest_about(&self, authors: &BTreeSet<HostId>) -> Digest {
+        Digest::new(self.among(authors).map(|(id, member)| (*id, member.held())))
+    }
+
+    /// Returns the records of `authors` that the host that sent `digest` lacks.
+    pub fn missing_about(&self, authors: &BTreeSet<HostId>, digest: &Digest) -> Vec<Record> {
+        self.among(authors)
+            .flat_map(|(id, member)| member.missing_from(digest.of(id)))
+            .collect()
+    }
+
+    fn among(&self, authors: &BTreeSet<HostId>) -> impl Iterator<Item = (&HostId, &Member)> {
+        authors
+            .iter()
+            .filter_map(|id| self.members.get_key_value(id))
     }
 
     /// Returns the records that the host that sent `digest` lacks.

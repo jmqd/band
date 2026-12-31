@@ -17,6 +17,7 @@
 //! - [`record`]: what hosts sign, one type for each kind
 //! - [`heartbeat`]: a sign of life that any host may pass on
 //! - [`digest`]: what a host tells another it holds
+//! - [`summary`]: the same in few bytes, for hosts that hold the same records
 //! - [`liveness`]: how a host judges whether another is up
 //! - [`registry`]: what one host knows about every member
 //! - [`heart`]: this host's open session, which its heartbeats come from
@@ -40,6 +41,7 @@ pub mod liveness;
 pub mod payload;
 pub mod record;
 pub mod registry;
+pub mod summary;
 pub mod version;
 mod wire;
 

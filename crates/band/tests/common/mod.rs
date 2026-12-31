@@ -132,7 +132,11 @@ impl Host {
         let address: SocketAddr = self.address().parse().expect("an address");
 
         endpoint(SecretKey::from_bytes(key))
-            .alpns(vec![ping::ALPN.to_vec(), sync::ALPN.to_vec()])
+            .alpns(
+                [ping::ALPN, sync::ALPN, sync::NEWS_ALPN]
+                    .map(Vec::from)
+                    .into(),
+            )
             .clear_ip_transports()
             .bind_addr(address)
             .expect("one address")

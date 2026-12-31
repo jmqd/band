@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Result;
-use band::sync::{ALPN, exchange, lock};
+use band::sync::{ALPN, NEWS_ALPN, exchange, hear_news, lock, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -20,6 +20,7 @@ use band_core::{
     payload::Payload,
     record::Announcement,
     registry::Registry,
+    summary::Summary,
 };
 use proptest::{
     collection::vec,
@@ -159,7 +160,125 @@ fn sync(
     })
 }
 
+/// `teller` tells the other what it knows of `authors`.
+fn news(
+    teller: &Mutex<Registry>,
+    listener: &Mutex<Registry>,
+    authors: &BTreeSet<HostId>,
+    width: usize,
+) -> [Result<BTreeSet<HostId>>; 2] {
+    run(async {
+        let (near, far) = duplex(width);
+        let tells = async move {
+            let (receive, send) = split(near);
+            tell_news(teller, &KEYS[1].id(), authors, send, receive).await
+        };
+        let hears = async move {
+            let (receive, send) = split(far);
+            hear_news(listener, &KEYS[0].id(), send, receive).await
+        };
+        let (tells, hears) = tokio::join!(tells, hears);
+        [tells, hears]
+    })
+}
+
+/// Two hosts that hold the same records and have heard different heartbeats.
+fn same_records() -> impl Strategy<Value = [Registry; 2]> {
+    let session = || (any::<bool>(), 0..5usize, 0..5usize);
+
+    (
+        vec(select(&RECORDS[..]), 0..8),
+        vec(proptest::option::of(session()), KEYS.len()),
+    )
+        .prop_map(|(records, sessions)| {
+            let mut hosts = [holding(&records), holding(&records)];
+
+            for (key, session) in sessions.into_iter().enumerate() {
+                let Some((second, a, b)) = session else {
+                    continue;
+                };
+
+                for (host, beats) in hosts.iter_mut().zip([a, b]) {
+                    *host = both(host, &SESSIONS[10 * key + 5 * usize::from(second) + beats]);
+                }
+            }
+
+            hosts
+        })
+}
+
+/// How many links each host has heard from each author, as a summary lists
+/// them after its hash.
+fn counts(registry: &Registry) -> Vec<u16> {
+    let summary = Summary::of(&registry.digest()).encode();
+
+    let (counts, []) = summary[32..].as_chunks() else {
+        panic!("a count is two bytes")
+    };
+
+    counts.iter().copied().map(u16::from_be_bytes).collect()
+}
+
 proptest! {
+    /// A hash, a count for each author, and only the links that are missing.
+    #[test]
+    fn hosts_with_the_same_records_send_each_other_little(
+        [a, b] in same_records(),
+        width in 1..500usize,
+    ) {
+        let expected = both(&a, &b).digest();
+        let missing = counts(&a).iter().zip(counts(&b)).filter(|(a, b)| *a < b).count();
+        let enough = (4 + 32 + 2 * counts(&a).len()) + (4 + 32 * missing);
+        let (a, b) = (Mutex::new(a), Mutex::new(b));
+        for result in sync(&a, &b, width, enough as u64) {
+            prop_assert!(result.is_ok(), "{result:?}");
+        }
+        prop_assert_eq!(lock(&a).digest(), expected.clone());
+        prop_assert_eq!(lock(&b).digest(), expected);
+    }
+
+    #[test]
+    fn a_peer_that_makes_up_links_changes_nothing(
+        before in registry(),
+        claims in vec(any::<u16>(), KEYS.len()),
+        link: [u8; 32],
+        extra in 0..2usize,
+    ) {
+        let digest = before.digest();
+        let mut summary = Summary::of(&digest).encode();
+        for (count, claim) in summary[32..].chunks_mut(2).zip(&claims) {
+            count.copy_from_slice(&claim.to_be_bytes());
+        }
+        let ahead = counts(&before).iter().zip(&claims).filter(|(ours, claim)| ours < claim).count();
+        let sent = [frame(&summary), frame(&link.repeat(ahead + extra))].concat();
+        let registry = Mutex::new(before);
+        let _outcome = run(exchange(&registry, &KEYS[1].id(), tokio::io::sink(), &sent[..]));
+        prop_assert_eq!(lock(&registry).digest(), digest);
+    }
+
+    #[test]
+    fn news_levels_what_two_hosts_know_of_its_authors_and_nothing_else(
+        a in registry(),
+        b in registry(),
+        about in proptest::sample::subsequence(vec![0, 1, 2, 3], 0..=4),
+        width in 1..20_000usize,
+    ) {
+        // News is about hosts of whom the teller has just heard.
+        let about: BTreeSet<_> = about.into_iter().map(|n: usize| KEYS[n].id()).collect();
+        let about: BTreeSet<_> = a.digest().authors().intersection(&about).copied().collect();
+        let others: BTreeSet<_> = KEYS.iter().map(|key| key.id()).filter(|id| !about.contains(id)).collect();
+        let expected = both(&a, &b).digest_about(&about);
+        let before = [&a, &b].map(|host| host.digest_about(&others));
+        let hosts = [Mutex::new(a), Mutex::new(b)];
+        for result in news(&hosts[0], &hosts[1], &about, width) {
+            prop_assert!(result.is_ok(), "{result:?}");
+        }
+        for (host, before) in hosts.iter().zip(before) {
+            prop_assert_eq!(lock(host).digest_about(&about), expected.clone());
+            prop_assert_eq!(lock(host).digest_about(&others), before);
+        }
+    }
+
     #[test]
     fn a_sync_levels_both_hosts_however_narrow_the_pipe(
         a in registry(),
@@ -213,16 +332,24 @@ proptest! {
         }
         let honest = pieces.iter().all(|piece| matches!(piece, Piece::Genuine(_)));
 
-        let digest = frame(&[]);
-        let sent = pieces.iter().map(Piece::bytes).fold(digest, |sent, bytes| [sent, bytes].concat());
-        let sent = [sent, frame(&[])].concat();
-        let registry = Mutex::new(before);
+        let pieces: Vec<u8> = pieces.iter().flat_map(Piece::bytes).collect();
+        let sent = [frame(&[]), pieces, frame(&[])].concat();
         let peer = KEYS[1].id();
-        let result = run(exchange(&registry, &peer, tokio::io::sink(), &sent[..]));
-        prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
-        // Only a peer that keeps to the protocol counts as up.
-        prop_assert!(honest || lock(&registry).member(&peer).unwrap().liveness == up_before);
-        prop_assert_eq!(lock(&registry).digest(), expected.digest());
+
+        for is_news in [false, true] {
+            let registry = Mutex::new(before.clone());
+            let result = if is_news {
+                run(hear_news(&registry, &peer, tokio::io::sink(), &sent[..]))
+            } else {
+                // A summary that matches nothing comes first.
+                let sent = [frame(&[0; 32]), sent.clone()].concat();
+                run(exchange(&registry, &peer, tokio::io::sink(), &sent[..]))
+            };
+            prop_assert_eq!(result.is_ok(), honest, "{:?}", result);
+            // Only a peer that keeps to the protocol counts as up.
+            prop_assert!(honest || lock(&registry).member(&peer).unwrap().liveness == up_before);
+            prop_assert_eq!(lock(&registry).digest(), expected.digest());
+        }
     }
 }
 
@@ -300,18 +427,29 @@ fn a_host_that_starts_or_returns_is_news_to_the_one_it_calls() {
             lock(&called).member(&caller.id()).unwrap().liveness,
             Liveness::Alive
         );
-        assert!(lock(&called).take_news(), "returns: {returns}");
+        assert!(
+            lock(&called).take_news().contains(&caller.id()),
+            "returns: {returns}"
+        );
     }
 }
 
 /// On a slow link the records can take too long, every time.
 #[test]
 fn heartbeats_get_through_even_if_no_record_does() {
-    let [earlier, later] = [&SESSIONS[1], &SESSIONS[3]].map(|shown| Mutex::new(shown.clone()));
-    let digest = 4 + lock(&later).digest().encode().len() as u64;
-    let [cut_off, _] = sync(&earlier, &later, 1 << 16, digest);
+    // The second host also holds a record, which will not arrive.
+    let earlier = Mutex::new(SESSIONS[1].clone());
+    let later = Mutex::new(both(&SESSIONS[3], &holding(&RECORDS[..1])));
+    let digest = lock(&later).digest();
+    let until_records = 4 + Summary::of(&digest).encode().len() + 4 + digest.encode().len();
+    let [cut_off, _] = sync(&earlier, &later, 1 << 16, until_records as u64);
     assert!(cut_off.is_err());
-    assert_eq!(lock(&earlier).digest(), lock(&later).digest());
+    let author = KEYS[0].id();
+    assert!(lock(&earlier).announcement(&author).is_none());
+    assert_eq!(
+        lock(&earlier).heartbeat(&author),
+        lock(&later).heartbeat(&author)
+    );
 }
 
 /// Otherwise a host that restarts and asks everyone at once would get the same
@@ -374,5 +512,6 @@ fn a_frame_that_claims_to_be_huge_is_refused_unread() {
 /// Daemons that speak this version must keep answering each other.
 #[test]
 fn syncs_keep_their_name() {
-    assert_eq!(ALPN, b"band/sync/2");
+    assert_eq!(ALPN, b"band/sync/3");
+    assert_eq!(NEWS_ALPN, b"band/news/0");
 }

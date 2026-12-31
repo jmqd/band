@@ -1,13 +1,13 @@
-//! Lets the fuzzer play the other end of an exchange. It can send any mix of
-//! raw bytes and well-formed frames, and holds some genuine records and
-//! digests to send or damage. Whatever it does, the host must finish, hold only
-//! genuine records and heartbeats, and never go back.
+//! Lets the fuzzer play the other end of a sync, or of news. It can send any
+//! mix of raw bytes and well-formed frames, and holds some genuine records,
+//! digests, summaries and links to send or damage. Whatever it does, the host
+//! must finish, hold only genuine records and heartbeats, and never go back.
 #![no_main]
 
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arbitrary::Arbitrary;
-use band::sync::{exchange, lock};
+use band::sync::{exchange, hear_news, lock, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -18,6 +18,7 @@ use band_core::{
     payload::Payload,
     record::Record,
     registry::Registry,
+    summary::Summary,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -70,6 +71,8 @@ static GENUINE: LazyLock<Genuine> = LazyLock::new(|| {
 /// The last part of a digest's entry: a session's version, and the count and
 /// link of a heartbeat.
 const HEARTBEAT_LEN: usize = 40 + 2 + 32;
+/// The length of a link, and of the hash that starts a summary.
+const HASH_LEN: usize = 32;
 
 #[derive(Arbitrary, Debug)]
 enum Piece<'a> {
@@ -78,10 +81,22 @@ enum Piece<'a> {
     Record(u8),
     Damaged { record: u8, at: u16, xor: u8 },
     Digest { which: u8, at: u16, xor: u8 },
+    /// The summary of what the host holds, with other counts.
+    Summary { counts: [u16; 2], at: u16, xor: u8 },
+    /// The latest links of some digests, end to end.
+    Links(Vec<u8>),
+}
+
+#[derive(Arbitrary, Debug)]
+enum Talk {
+    Sync,
+    HearNews,
+    TellNews,
 }
 
 #[derive(Arbitrary, Debug)]
 struct Input<'a> {
+    talk: Talk,
     held: [Option<u8>; 2],
     pieces: Vec<Piece<'a>>,
 }
@@ -117,6 +132,7 @@ fuzz_target!(|input: Input| {
         hear(&mut registry, &digest);
     }
     let before = registry.clone();
+    let summary = Summary::of(&before.digest()).encode();
 
     let mut sent = vec![];
     for piece in input.pieces {
@@ -130,6 +146,20 @@ fuzz_target!(|input: Input| {
             Piece::Digest { which, at, xor } => {
                 frame(&mut sent, &damage(pick(digests, which), at, xor));
             }
+            Piece::Summary { counts, at, xor } => {
+                let mut summary = summary.clone();
+                for (old, new) in summary[HASH_LEN..].chunks_mut(2).zip(counts) {
+                    old.copy_from_slice(&new.to_be_bytes());
+                }
+                frame(&mut sent, &damage(&summary, at, xor));
+            }
+            Piece::Links(which) => {
+                let links = which.into_iter().take(4).map(|which| {
+                    let digest = pick(digests, which);
+                    &digest[digest.len() - HASH_LEN..]
+                });
+                frame(&mut sent, &links.collect::<Vec<_>>().concat());
+            }
         }
     }
 
@@ -139,7 +169,17 @@ fuzz_target!(|input: Input| {
         .expect("a runtime starts");
     // Any outcome is fine, as long as there is one.
     let peer = KEYS[1].id();
-    let _outcome = runtime.block_on(exchange(&registry, &peer, tokio::io::sink(), &sent[..]));
+    let sink = tokio::io::sink();
+    let _outcome = runtime.block_on(async {
+        match input.talk {
+            Talk::Sync => exchange(&registry, &peer, sink, &sent[..]).await,
+            Talk::HearNews => hear_news(&registry, &peer, sink, &sent[..]).await,
+            Talk::TellNews => {
+                let authors = before.digest().authors();
+                tell_news(&registry, &peer, &authors, sink, &sent[..]).await
+            }
+        }
+    });
 
     let after = lock(&registry);
     assert!(before.missing_from(&after.digest()).is_empty(), "went back");

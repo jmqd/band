@@ -1,7 +1,7 @@
 //! What a host tells another it holds, so that the other can work out what it
 //! lacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use thiserror::Error;
 
@@ -42,6 +42,15 @@ impl Digest {
 
     pub(crate) fn of(&self, author: &HostId) -> Held {
         self.0.get(author).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn iter(&self) -> btree_map::Iter<'_, HostId, Held> {
+        self.0.iter()
+    }
+
+    /// The authors of whom its sender holds something.
+    pub fn authors(&self) -> BTreeSet<HostId> {
+        self.0.keys().copied().collect()
     }
 
     /// The length of the digest of a band of `members` hosts, at most.

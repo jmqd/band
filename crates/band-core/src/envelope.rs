@@ -66,12 +66,12 @@ impl Kind {
 
     /// Opens every record of this kind. It keeps a record's signature from
     /// passing as one over anything else, and it names the algorithm. Another
-    /// format also needs a new sync protocol version, because `band/sync/2`
-    /// promises these.
+    /// format also needs new versions of the protocols in `band::sync`, which
+    /// promise these.
     const fn format(self) -> &'static [u8] {
         match (self, self.algorithm()) {
             (Self::Announcement, Algorithm::MlDsa87) => b"band/announcement/0 ML-DSA-87\n",
-            (Self::Session, Algorithm::MlDsa87) => b"band/session/0 ML-DSA-87\n",
+            (Self::Session, Algorithm::MlDsa87) => b"band/session/1 ML-DSA-87\n",
         }
     }
 

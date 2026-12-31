@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use band::sync::{self, exchange, lock, now};
+use band::sync::{self, exchange, hear_news, lock, now, tell_news};
 use band_core::{
     announcer::Announcer,
     chain::Secret,
@@ -112,6 +112,14 @@ struct Announcing {
     home: LockedHome,
 }
 
+/// What a sync is about.
+#[derive(Clone)]
+enum Topic {
+    Everything,
+    /// Only what this host knows of these.
+    News(Arc<BTreeSet<HostId>>),
+}
+
 /// Runs until the process is told to stop.
 pub async fn run(home: Home, members: Members, sync_every: Interval) -> Result<()> {
     let Keys {
@@ -203,7 +211,11 @@ async fn bind(key: SecretKey, address: SocketAddr) -> Result<Endpoint> {
                 .build(),
         )
         .secret_key(key)
-        .alpns(vec![ping::ALPN.to_vec(), sync::ALPN.to_vec()])
+        .alpns(
+            [ping::ALPN, sync::ALPN, sync::NEWS_ALPN]
+                .map(Vec::from)
+                .into(),
+        )
         .clear_ip_transports()
         .bind_addr(address)?
         .bind()
@@ -323,7 +335,9 @@ impl Daemon {
         let mut rounds = interval(NEWS_INTERVAL);
         rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut seen = BTreeMap::new();
-        let mut untold = false;
+        let mut has_caught_up = false;
+        let mut news = BTreeSet::new();
+        let up = [Liveness::Alive, Liveness::Unknown];
 
         loop {
             rounds.tick().await;
@@ -333,8 +347,23 @@ impl Daemon {
                 self.beat();
             }
 
-            if lock(&self.registry).take_news() || untold {
-                untold = !self.spread_news().await;
+            if !has_caught_up {
+                has_caught_up = reached_any(self.sync_with_some(&up, &Topic::Everything)).await;
+                // The others know all that this brought in. Until it succeeds,
+                // it is also how they learn of this host.
+                news = lock(&self.registry).take_news();
+                news.retain(|id| *id == self.id());
+                continue;
+            }
+
+            news.append(&mut lock(&self.registry).take_news());
+
+            if !news.is_empty() {
+                let topic = Topic::News(Arc::new(news.clone()));
+
+                if reached_any(self.sync_with_some(&up, &topic)).await {
+                    news.clear();
+                }
             }
         }
     }
@@ -365,24 +394,10 @@ impl Daemon {
         }
     }
 
-    /// Returns whether this host's news is on its way: at least one peer has
-    /// it, or none seems to be up, and then the regular syncs must do.
-    async fn spread_news(self: &Arc<Self>) -> bool {
-        let mut syncs = self.sync_with_some(&[Liveness::Alive, Liveness::Unknown]);
-        let mut told = syncs.is_empty();
-
-        while !told && let Some(synced) = syncs.join_next().await {
-            told = synced.unwrap_or(false);
-        }
-
-        syncs.detach_all();
-        told
-    }
-
     /// Starts syncs with a few random peers at once, out of those with one of
     /// the verdicts in `preferred`, and in that order. Each returns whether it
     /// succeeded.
-    fn sync_with_some(self: &Arc<Self>, preferred: &[Liveness]) -> JoinSet<bool> {
+    fn sync_with_some(self: &Arc<Self>, preferred: &[Liveness], topic: &Topic) -> JoinSet<bool> {
         let mut peers: Vec<_> = lock(&self.registry)
             .iter()
             .filter(|(id, _)| **id != self.id())
@@ -398,8 +413,8 @@ impl Daemon {
             .into_iter()
             .take(FANOUT)
             .map(|(_, peer)| {
-                let daemon = self.clone();
-                async move { daemon.sync(&peer).await.is_ok() }
+                let (daemon, topic) = (self.clone(), topic.clone());
+                async move { daemon.sync(&peer, &topic).await.is_ok() }
             })
             .collect()
     }
@@ -410,7 +425,8 @@ impl Daemon {
         // A host that finds all others silent may itself be the one that was
         // cut off, and be back by now.
         let preferred = [Liveness::Alive, Liveness::Unknown, Liveness::Silent];
-        let mut syncs = self.sync_with_some(&preferred);
+        let farewell = Topic::News(Arc::new(BTreeSet::from([self.id()])));
+        let mut syncs = self.sync_with_some(&preferred, &farewell);
         let mut told = syncs.is_empty();
         let finish = async {
             while let Some(synced) = syncs.join_next().await {
@@ -437,7 +453,7 @@ impl Daemon {
 
         loop {
             turns.tick().await;
-            let result = self.sync(&peer).await;
+            let result = self.sync(&peer, &Topic::Everything).await;
 
             // Only changes are logged, so a host that stays down costs a line.
             match &result {
@@ -450,11 +466,21 @@ impl Daemon {
         }
     }
 
-    async fn sync(&self, member: &Member) -> Result<()> {
-        let (connection, mut send, mut receive) = self.dial(member, sync::ALPN).await?;
-        in_time("syncing", EXCHANGE_TIMEOUT, async {
-            let strangers = exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
-            self.report(strangers, &member.id);
+    async fn sync(&self, member: &Member, topic: &Topic) -> Result<()> {
+        let (registry, id) = (&self.registry, &member.id);
+        let (alpn, what) = match topic {
+            Topic::Everything => (sync::ALPN, "syncing"),
+            Topic::News(_) => (sync::NEWS_ALPN, "telling news"),
+        };
+        let (connection, mut send, mut receive) = self.dial(member, alpn).await?;
+        in_time(what, EXCHANGE_TIMEOUT, async {
+            let strangers = match topic {
+                Topic::Everything => exchange(registry, id, &mut send, &mut receive).await?,
+                Topic::News(about) => {
+                    tell_news(registry, id, about, &mut send, &mut receive).await?
+                }
+            };
+            self.report(strangers, id);
             // The other end finishes its stream only after it has everything,
             // so hanging up before then could discard records still in flight.
             receive.read_to_end(0).await?;
@@ -580,12 +606,19 @@ impl Daemon {
         in_time("serving it", EXCHANGE_TIMEOUT, async {
             let (mut send, mut receive) = connection.accept_bi().await?;
 
-            if connection.alpn() == sync::ALPN {
-                let strangers =
-                    exchange(&self.registry, &member.id, &mut send, &mut receive).await?;
-                self.report(strangers, &member.id);
-            } else {
-                pong(&mut send, &mut receive).await?;
+            let (registry, id) = (&self.registry, &member.id);
+
+            match connection.alpn() {
+                sync::ALPN => {
+                    let strangers = exchange(registry, id, &mut send, &mut receive).await?;
+                    self.report(strangers, id);
+                }
+                sync::NEWS_ALPN => {
+                    let strangers = hear_news(registry, id, &mut send, &mut receive).await?;
+                    self.report(strangers, id);
+                }
+                // The endpoint accepts no other.
+                _ => pong(&mut send, &mut receive).await?,
             }
 
             Ok(send.finish()?)
@@ -732,6 +765,19 @@ fn warn_if_ahead(time: Timestamp) {
 
 fn secret() -> Secret {
     Secret::from_random(rand::random())
+}
+
+/// Returns whether one of `calls` has succeeded, as soon as one does. If there
+/// are none, because no peer seems to be up, the regular syncs must do.
+async fn reached_any(mut calls: JoinSet<bool>) -> bool {
+    let mut reached = calls.is_empty();
+
+    while !reached && let Some(call) = calls.join_next().await {
+        reached = call.unwrap_or(false);
+    }
+
+    calls.detach_all();
+    reached
 }
 
 async fn in_time<T>(
