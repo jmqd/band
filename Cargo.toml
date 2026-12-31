@@ -27,3 +27,9 @@ let_underscore_must_use = "warn"
 unused_result_ok = "warn"
 unwrap_used = "warn"
 undocumented_unsafe_blocks = "warn"
+
+# Every start of a daemon computes 16,384 hashes, and tests start thousands.
+[profile.dev.package]
+aws-lc-rs.opt-level = 2
+aws-lc-sys.opt-level = 2
+band-core.opt-level = 2

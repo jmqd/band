@@ -6,7 +6,6 @@
 
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File},
     net::Ipv4Addr,
     ops::Deref,
@@ -19,31 +18,12 @@ use std::{
     thread,
 };
 
-use serde::Deserialize;
 use tempfile::TempDir;
 
-use crate::common::{self, Host, Running};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Description {
-    hosts: BTreeMap<String, u16>,
-    #[serde(default)]
-    links: BTreeMap<String, BTreeMap<String, Netem>>,
-}
-
-/// Options of tc-netem(8) and their values.
-type Netem = BTreeMap<String, String>;
-
-fn descriptions() -> BTreeMap<String, Description> {
-    let bands = env::var("BAND_LAB_BANDS").expect("scripts/check.sh lab sets BAND_LAB_BANDS");
-    serde_json::from_str(&bands).expect("lab/bands.nix describes bands")
-}
-
-/// The names of every band that the lab can start.
-pub fn bands() -> impl Iterator<Item = String> {
-    descriptions().into_keys()
-}
+use crate::{
+    bands::{Description, Quality, description},
+    common::{self, Host, Running},
+};
 
 /// A network of its own, which goes when this is dropped.
 pub struct Namespace(String);
@@ -311,9 +291,7 @@ pub struct Lab {
 
 impl Lab {
     pub fn start(band: &str) -> Self {
-        let description = descriptions().remove(band);
-        let Description { hosts, links } =
-            description.unwrap_or_else(|| panic!("lab/bands.nix has no {band}"));
+        let Description { hosts, links } = description(band);
         let dir = TempDir::new().expect("a directory");
         let mut regions = BTreeMap::new();
 
@@ -332,8 +310,8 @@ impl Lab {
         };
 
         for (a, others) in &links {
-            for (b, netem) in others {
-                lab.link(lab.region(a), lab.region(b), netem);
+            for (b, quality) in others {
+                lab.link(lab.region(a), lab.region(b), *quality);
             }
         }
 
@@ -343,12 +321,13 @@ impl Lab {
         lab
     }
 
-    fn link(&self, a: &Region, b: &Region, netem: &Netem) {
-        let netem: Vec<_> = netem
-            .iter()
-            .flat_map(|(key, value)| [&**key, value])
-            .collect();
-        let netem = netem.join(" ");
+    fn link(&self, a: &Region, b: &Region, quality: Quality) {
+        let Quality {
+            delay_ms,
+            jitter_ms,
+            loss_percent,
+        } = quality;
+        let netem = format!("delay {delay_ms}ms {jitter_ms}ms loss {loss_percent}%");
         a.router.ip(&format!(
             "link add region{} type veth peer name region{} netns {}",
             b.number, a.number, b.router.0
@@ -371,12 +350,8 @@ impl Lab {
         region.unwrap_or_else(|| panic!("{} has no region {name}", self.band))
     }
 
-    pub fn regions(&self) -> impl Iterator<Item = &Region> {
-        self.regions.values()
-    }
-
     pub fn machines(&self) -> impl Iterator<Item = &Machine> {
-        self.regions().flat_map(|region| &region.machines)
+        self.regions.values().flat_map(|region| &region.machines)
     }
 }
 

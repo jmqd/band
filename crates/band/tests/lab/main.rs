@@ -4,19 +4,19 @@
 //! These need root on Linux and the bands from `lab/bands.nix`, both of which
 //! `scripts/check.sh lab` provides, so a plain `cargo test` skips them.
 
+#[path = "../common/bands.rs"]
+mod bands;
 #[path = "../common/mod.rs"]
 mod common;
 mod network;
 
 use std::{
-    collections::BTreeSet,
-    env, fs, thread,
+    fs, thread,
     time::{Duration, Instant},
 };
 
-use common::{Host, eventually, members, stdout};
-use network::{Lab, Machine, Place, Region, bands, cut, split};
-use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+use common::{Host, members, stdout};
+use network::{Lab, Machine, cut, split};
 
 fn all_know(machines: &[Machine], about: &Host, expected: &str) {
     for machine in machines {
@@ -269,118 +269,5 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
     for host in others {
         assert_eq!(host.payload_of(genuine), "genuine");
         assert!(!stdout(&host.ask("members", &[])).contains(impostor.id()));
-    }
-}
-
-/// Harms every band at random for a while, then heals it and checks that all
-/// its hosts agree on the last records confirmed.
-///
-/// `BAND_LAB_SEED` repeats the same harm in the same order, though real
-/// daemons never repeat their timing exactly. `BAND_LAB_STEPS` sets how much.
-#[test]
-#[ignore = "needs Linux: run scripts/check.sh lab"]
-fn every_band_survives_random_harm() {
-    let setting = |name| {
-        let text = env::var(name).ok()?;
-        Some(text.parse().expect("a number"))
-    };
-    let seed = setting("BAND_LAB_SEED").unwrap_or_else(rand::random);
-    let steps = setting("BAND_LAB_STEPS").unwrap_or(100);
-    eprintln!("BAND_LAB_SEED={seed} BAND_LAB_STEPS={steps}");
-
-    thread::scope(|scope| {
-        for band in bands() {
-            scope.spawn(move || survives_random_harm(&band, seed, steps));
-        }
-    });
-}
-
-fn survives_random_harm(band: &str, seed: u64, steps: u64) {
-    let lab = Lab::start(band);
-    let machines: Vec<&Machine> = lab.machines().collect();
-    let regions: Vec<&Region> = lab.regions().collect();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut down = BTreeSet::new();
-    let mut frozen = BTreeSet::new();
-    let mut cuts = vec![];
-    // As `members` shows them, so that a later one sorts after an earlier one.
-    let mut confirmed = vec!["-".to_owned(); machines.len()];
-
-    for step in 0..steps {
-        let n = rng.random_range(0..machines.len());
-        let machine = machines[n];
-
-        let harm = match rng.random_range(0..12) {
-            _ if down.remove(&n) => {
-                machine.boot();
-                "boots".to_owned()
-            }
-            _ if frozen.remove(&n) => {
-                machine.thaw();
-                "thaws".to_owned()
-            }
-            0..5 => {
-                let payload = format!("step {step}");
-                let record = format!("{} {payload}", machine.announce(&payload));
-                assert!(record > confirmed[n], "{record} follows {}", confirmed[n]);
-                confirmed[n] = record;
-                "announces".to_owned()
-            }
-            5 => {
-                machine.kill();
-                down.insert(n);
-                "is killed".to_owned()
-            }
-            6 => {
-                machine.stop();
-                down.insert(n);
-                "stops".to_owned()
-            }
-            7 => {
-                machine.freeze();
-                frozen.insert(n);
-                "freezes".to_owned()
-            }
-            8 | 9 => {
-                let [from, to]: [&dyn Place; 2] = [(); 2].map(|()| {
-                    let region: &dyn Place = *regions.choose(&mut rng).expect("a region");
-                    let machine: &dyn Place = *machines.choose(&mut rng).expect("a machine");
-                    if rng.random() { region } else { machine }
-                });
-                cuts.push(cut(from, to));
-
-                format!(
-                    "watches a cut from {} to {}",
-                    from.addresses(),
-                    to.addresses()
-                )
-            }
-            10 => {
-                cuts.clear();
-                "watches every cut mend".to_owned()
-            }
-            _ => {
-                machine.degrade("delay 30ms 20ms loss 15% reorder 20%");
-                "gets a bad network".to_owned()
-            }
-        };
-        eprintln!("{band}, step {step}: {} {harm}", machine.name);
-        thread::sleep(Duration::from_millis(rng.random_range(0..400)));
-    }
-
-    drop(cuts);
-    down.iter().for_each(|&n| machines[n].boot());
-    frozen.iter().for_each(|&n| machines[n].thaw());
-    machines.iter().for_each(|machine| machine.degrade(""));
-
-    for (author, record) in machines.iter().zip(&confirmed) {
-        for host in &machines {
-            let (here, there) = (&host.name, &author.name);
-            eventually(
-                &format!("in {band}, {here} has {record:?} of {there}"),
-                || (host.record_of(author) == *record).then_some(()),
-            );
-            host.eventually_sees(author, "alive");
-        }
     }
 }
