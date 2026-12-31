@@ -1,12 +1,13 @@
 //! Answers the commands that come from this machine, over the daemon's socket.
 //!
 //! A command is a line that names it, then its input up to the end of the
-//! stream. The answer ends with a line that starts with `done` or `error`.
+//! stream. The answer ends with a line that starts with `done` or `error`. Only
+//! `watch` has no end: it goes on until whoever sent it hangs up.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Error, Result, anyhow, ensure};
-use band_core::payload::Payload;
+use band_core::{clock::WallTime, payload::Payload, registry::MemberView};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -44,6 +45,15 @@ async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: UnixStream) -> Res
     let mut read = BufReader::new(read);
     let (mut name, mut input) = (String::new(), vec![]);
     read.read_line(&mut name).await?;
+
+    if name.trim_end() == "watch" {
+        return tokio::select! {
+            result = watch(daemon, &mut write) => result,
+            // This ends when the other end hangs up.
+            _ = read.read_to_end(&mut input) => Ok(()),
+        };
+    }
+
     read.read_to_end(&mut input).await?;
 
     let answer = match name.trim_end() {
@@ -72,30 +82,60 @@ async fn answer<P: Platform>(daemon: &Arc<Daemon<P>>, stream: UnixStream) -> Res
     Ok(())
 }
 
-/// One line for each member. A payload prints escaped, so no host can forge
-/// another's line.
+/// One line for each member.
 fn list_members<P: Platform>(daemon: &Daemon<P>) -> String {
     let now = daemon.known().now();
-    let or_dash = |text: Option<String>| text.unwrap_or_else(|| "-".to_owned());
+    let known = daemon.known().read();
+    let lines = known.iter().map(|(id, member)| {
+        let (liveness, record) = (member.liveness, record_of(&member));
+        format!("{id} {liveness} {} {record}\n", heard_ago(&member, now))
+    });
 
-    daemon
-        .known()
-        .read()
-        .iter()
-        .map(|(id, member)| {
-            let liveness = member.liveness;
-            let heard = member.last_heard.map(|heard| now.since(heard).to_string());
-            let announced = member
-                .announcement
-                .map(|announcement| format!("{} {}", announcement.time(), announcement.payload()));
+    lines.collect()
+}
 
-            format!(
-                "{id} {liveness} {} {}\n",
-                or_dash(heard),
-                or_dash(announced)
-            )
-        })
-        .collect()
+/// Writes the same lines, and then again each one that says something new. How
+/// long ago a member was heard changes all the time, so that alone is not new.
+/// Whoever reads too slowly misses what did not last.
+async fn watch<P: Platform>(
+    daemon: &Daemon<P>,
+    write: &mut (impl AsyncWriteExt + Unpin),
+) -> Result<()> {
+    let mut known = daemon.known().follow();
+    let mut written = BTreeMap::new();
+
+    loop {
+        let mut lines = String::new();
+        let now = daemon.known().now();
+
+        for (id, member) in known.borrow_and_update().iter() {
+            let news = (member.liveness, record_of(&member));
+
+            if written.get(id) != Some(&news) {
+                let (liveness, record) = &news;
+                let heard = heard_ago(&member, now);
+                lines += &format!("{id} {liveness} {heard} {record}\n");
+                written.insert(*id, news);
+            }
+        }
+
+        write.write_all(lines.as_bytes()).await?;
+        known.changed().await?;
+    }
+}
+
+fn heard_ago(member: &MemberView<'_>, now: WallTime) -> String {
+    let heard = member.last_heard.map(|heard| now.since(heard).to_string());
+    heard.unwrap_or_else(|| "-".to_owned())
+}
+
+/// A payload prints escaped, so no host can forge another's line.
+fn record_of(member: &MemberView<'_>) -> String {
+    let record = member
+        .announcement
+        .map(|announcement| format!("{} {}", announcement.time(), announcement.payload()));
+
+    record.unwrap_or_else(|| "-".to_owned())
 }
 
 /// Pings every member and writes a line for each. Fails unless all answer.

@@ -4,7 +4,10 @@ use anyhow::{Result, bail};
 use band::{home::Home, machine, members::Members};
 use band_core::interval::Interval;
 use clap::{Args, Parser, Subcommand};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 
 /// Self-organizing hosts over a gossip mesh.
 #[derive(Parser)]
@@ -67,6 +70,9 @@ enum Command {
     /// Last are the time and payload of the member's last announcement, or `-`
     /// if none has arrived. That time is by the member's own clock.
     Members(HomeArg),
+    /// List every member as `members` does, and then again each one that comes,
+    /// goes or announces something, until the daemon stops.
+    Watch(HomeArg),
 }
 
 fn main() -> Result<()> {
@@ -108,18 +114,28 @@ async fn run(command: Command) -> Result<()> {
             writeln!(out, "{}", ask(home, "announce", payload.as_bytes()).await?)?;
         }
         Command::Members(home) => drop(ask(home, "members", b"").await?),
+        Command::Watch(HomeArg { home }) => {
+            let mut socket = Home::new(home).connect().await?;
+            socket.write_all(b"watch\n").await?;
+            answer(&mut socket).await?;
+        }
     }
 
     Ok(())
 }
 
-/// Runs a command in the local daemon. Prints each line of its answer except
-/// the last, and returns what the last one says after `done`.
+/// Runs a command in the local daemon, and returns what it says once done.
 async fn ask(HomeArg { home }: HomeArg, command: &str, input: &[u8]) -> Result<String> {
     let mut socket = Home::new(home).connect().await?;
     let request = [command.as_bytes(), b"\n", input].concat();
     socket.write_all(&request).await?;
     socket.shutdown().await?;
+    answer(&mut socket).await
+}
+
+/// Prints each line of an answer except the last, and returns what the last one
+/// says after `done`.
+async fn answer(socket: &mut UnixStream) -> Result<String> {
     let mut lines = BufReader::new(socket).lines();
     while let Some(line) = lines.next_line().await? {
         match line.split_once(' ') {

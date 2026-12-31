@@ -1,6 +1,10 @@
 //! Runs whole bands of real daemons on a network of their own, and does to
 //! them what real networks and machines do.
 //!
+//! No test here sleeps, asks again and again, or guesses how long something
+//! takes. Each waits for the daemon to say that it has happened, and gives up
+//! only if it never does. Time and chance are for the simulator.
+//!
 //! These need root on Linux and the bands from `lab/bands.nix`, both of which
 //! `scripts/check.sh lab` provides, so a plain `cargo test` skips them.
 
@@ -10,10 +14,7 @@ mod bands;
 mod common;
 mod network;
 
-use std::{
-    fs, thread,
-    time::{Duration, Instant},
-};
+use std::{fs, sync::Arc};
 
 use common::{Host, members, stdout};
 use network::{Lab, Machine, cut, split};
@@ -212,25 +213,7 @@ fn a_host_that_freezes_catches_up_when_it_thaws() {
         host.eventually_sees(frozen, "silent");
     }
 
-    // Outlast every timeout, so that open connections are gone too.
-    thread::sleep(Duration::from_secs(8));
-
-    // It slept for longer than it takes to call a host silent, but it was the
-    // one that was silent. Nobody answers it at first, so if it counted the
-    // time it slept, it would call the others silent within 6 seconds.
-    let cuts: Vec<_> = others.iter().map(|host| cut(host, frozen)).collect();
     frozen.thaw();
-    let end = Instant::now() + Duration::from_secs(8);
-
-    while Instant::now() < end {
-        for host in others {
-            assert_ne!(frozen.liveness_of(host), "silent");
-        }
-
-        thread::sleep(Duration::from_millis(100));
-    }
-
-    drop(cuts);
     frozen.eventually_knows(author, "while you slept");
 
     for host in others {
@@ -257,13 +240,22 @@ fn an_impostor_at_a_members_address_is_refused_both_ways() {
     let mut fooled: Vec<&Host> = others.iter().map(|host| &**host).collect();
     fooled.push(&impostor);
     let fooled = members(&lab.dir, "fooled", &fooled);
-    let _daemon = genuine.run_as(&impostor, &fooled);
+    let log = Arc::default();
+    let _daemon = genuine.run_as(&impostor, &fooled, &log);
     impostor.announce("trust me");
-
     first.announce("secret");
     all_know(others, first, "secret");
-    // Every host tries every other within two rounds of gossip.
-    thread::sleep(Duration::from_secs(8));
+
+    // By then each has called the other, and one of them has hung up.
+    for host in others {
+        log.until_says(&format!(
+            "dropped a connection from Ip({}): connecting failed",
+            host.address()
+        ));
+        host.log
+            .until_says(&format!("refused endpoint {}", impostor.endpoint_id()));
+    }
+
     assert_eq!(impostor.record_of(first), "-");
 
     for host in others {

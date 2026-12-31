@@ -6,13 +6,13 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    io::{BufRead, BufReader},
     net::Ipv4Addr,
     ops::Deref,
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::{self, ChildStderr, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 use crate::{
     bands::{Description, Quality, description},
-    common::{self, Host, Running},
+    common::{self, Host, PATIENCE, Running},
 };
 
 /// A network of its own, which goes when this is dropped.
@@ -171,6 +171,39 @@ impl Place for Region {
     }
 }
 
+/// What a daemon has logged so far, and a way to wait for more.
+#[derive(Default)]
+pub struct Log {
+    lines: Mutex<Vec<String>>,
+    grown: Condvar,
+}
+
+impl Log {
+    /// Takes in each line as soon as it is written, until the writer is gone.
+    fn follow(self: &Arc<Self>, output: ChildStderr) {
+        let log = self.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                log.lines.lock().expect("no panic").push(line);
+                log.grown.notify_all();
+            }
+        });
+    }
+
+    /// Waits until a line contains `text`.
+    pub fn until_says(&self, text: &str) {
+        let lines = self.lines.lock().expect("no panic");
+        let (lines, waited) = self
+            .grown
+            .wait_timeout_while(lines, PATIENCE, |lines| {
+                !lines.iter().any(|line| line.contains(text))
+            })
+            .expect("no panic");
+        drop(lines);
+        assert!(!waited.timed_out(), "no line ever said {text:?}");
+    }
+}
+
 /// A host, and what can happen to it.
 pub struct Machine {
     pub name: String,
@@ -179,6 +212,8 @@ pub struct Machine {
     router: Arc<Namespace>,
     members: PathBuf,
     daemon: Mutex<Option<Running>>,
+    /// What all its daemons have logged.
+    pub log: Arc<Log>,
 }
 
 impl Machine {
@@ -207,26 +242,20 @@ impl Machine {
             router,
             members: dir.join("members"),
             daemon: Mutex::new(None),
+            log: Arc::default(),
         }
     }
 
     /// Runs a daemon as any host, from this machine's address.
-    pub fn run_as(&self, host: &Host, members: &Path) -> Running {
-        let log = File::options()
-            .create(true)
-            .append(true)
-            .open(self.log())
-            .expect("the log is writable");
-
-        Running::start(self.namespace.inside(&host.daemon(members)).stderr(log))
-    }
-
-    fn log(&self) -> PathBuf {
-        self.host.home.with_extension("log")
+    pub fn run_as(&self, host: &Host, members: &Path, log: &Arc<Log>) -> Running {
+        let mut daemon = self.namespace.inside(&host.daemon(members));
+        let mut running = Running::start(daemon.stderr(Stdio::piped()));
+        log.follow(running.stderr());
+        running
     }
 
     pub fn boot(&self) {
-        let daemon = self.run_as(&self.host, &self.members);
+        let daemon = self.run_as(&self.host, &self.members, &self.log);
         let before = self.daemon.lock().expect("no panic").replace(daemon);
         assert!(before.is_none(), "{} was already up", self.name);
     }
@@ -362,8 +391,7 @@ impl Drop for Lab {
         }
 
         for machine in self.machines() {
-            let log = fs::read_to_string(machine.log()).unwrap_or_default();
-            let lines: Vec<_> = log.lines().collect();
+            let lines = machine.log.lines.lock().expect("no panic");
             let last = &lines[lines.len().saturating_sub(20)..];
             eprintln!(
                 "--- {}: {} {}\n{}",

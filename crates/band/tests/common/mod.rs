@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStderr, Command, Output, Stdio},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicU16, Ordering},
@@ -28,7 +28,7 @@ use tempfile::TempDir;
 
 /// How long anything may take before a test gives up on it. In the lab, a host
 /// may need several syncs with every other, many of which time out.
-const PATIENCE: Duration = Duration::from_secs(90);
+pub const PATIENCE: Duration = Duration::from_secs(90);
 
 pub struct Host {
     pub home: PathBuf,
@@ -103,6 +103,13 @@ impl Host {
         self.line.split(' ').next().expect("a line holds an ID")
     }
 
+    pub fn endpoint_id(&self) -> &str {
+        self.line
+            .split(' ')
+            .nth(1)
+            .expect("a line has three fields")
+    }
+
     pub fn address(&self) -> SocketAddr {
         let address = self.line.rsplit(' ').next();
         let address = address.expect("a line ends in an address");
@@ -164,6 +171,14 @@ impl Running {
         running
     }
 
+    /// Its log, if it was started with a pipe for that.
+    pub fn stderr(&mut self) -> ChildStderr {
+        self.0
+            .stderr
+            .take()
+            .expect("stderr is piped, and taken once")
+    }
+
     /// Stops the process where it is, as when a virtual machine is paused.
     pub fn freeze(&self) {
         assert!(signal("STOP", self.0.id()));
@@ -176,9 +191,10 @@ impl Running {
     /// Asks the daemon to stop, and checks that it does.
     pub fn stops(mut self) {
         assert!(signal("TERM", self.0.id()));
-        let exit = eventually("the daemon stops", || {
-            self.0.try_wait().expect("the daemon can be waited for")
-        });
+        let (done, exited) = mpsc::channel();
+        thread::spawn(move || done.send(self.0.wait()));
+        let exit = exited.recv_timeout(PATIENCE).expect("the daemon stops");
+        let exit = exit.expect("the daemon can be waited for");
         assert!(exit.success(), "{exit:?}");
     }
 }
@@ -213,10 +229,44 @@ impl Host {
     fn view_of(&self, about: &Host) -> [String; 3] {
         let output = self.ask("members", &[]);
         assert!(output.status.success(), "{output:?}");
-        let output = stdout(&output);
-        let mut fields = line_about(&output, about).splitn(4, ' ').skip(1);
+        view(line_about(&stdout(&output), about))
+    }
 
-        [(); 3].map(|()| fields.next().expect("four fields").to_owned())
+    /// Follows what this host makes of `about` until it is as wanted. Every
+    /// change arrives by itself, so nothing is asked twice or missed.
+    fn until(&self, about: &Host, what: &str, wanted: impl Fn(&[String; 3]) -> bool) {
+        let mut watch = self
+            .command("watch", &[])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("band runs");
+        let output = BufReader::new(watch.stdout.take().expect("stdout is piped"));
+        let _watch = Running(watch);
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                // Nobody listens any more once all is as wanted.
+                if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let deadline = Instant::now() + PATIENCE;
+
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = lines.recv_timeout(left).unwrap_or_else(|e| {
+                panic!(
+                    "gave up waiting until {} {what} {}: {e}",
+                    self.address(),
+                    about.address()
+                )
+            });
+
+            if line.starts_with(about.id()) && wanted(&view(&line)) {
+                return;
+            }
+        }
     }
 
     pub fn record_of(&self, about: &Host) -> String {
@@ -226,11 +276,7 @@ impl Host {
 
     /// The payload alone, or `-`.
     pub fn payload_of(&self, about: &Host) -> String {
-        let record = self.record_of(about);
-        let payload = record
-            .split_once(' ')
-            .map(|(_, payload)| payload.to_owned());
-        payload.unwrap_or(record)
+        payload_in(&self.record_of(about)).to_owned()
     }
 
     pub fn liveness_of(&self, about: &Host) -> String {
@@ -245,18 +291,30 @@ impl Host {
     }
 
     pub fn eventually_sees(&self, about: &Host, expected: &str) {
-        let (here, there) = (self.address(), about.address());
-        eventually(&format!("{here} sees {there} as {expected}"), || {
-            (self.liveness_of(about) == expected).then_some(())
+        self.until(about, &format!("says {expected} of"), |[liveness, ..]| {
+            liveness == expected
         });
     }
 
     pub fn eventually_knows(&self, about: &Host, expected: &str) {
-        let (here, there) = (self.address(), about.address());
-        eventually(&format!("{here} learns {expected:?} of {there}"), || {
-            (self.payload_of(about) == expected).then_some(())
+        self.until(about, &format!("learns {expected:?} of"), |[.., record]| {
+            payload_in(record) == expected
         });
     }
+}
+
+/// What a line says after the ID: whether the member is up, how long ago it was
+/// heard, and its record.
+fn view(line: &str) -> [String; 3] {
+    let mut fields = line.splitn(4, ' ').skip(1);
+    [(); 3].map(|()| fields.next().expect("four fields").to_owned())
+}
+
+/// The payload alone, or `-`.
+fn payload_in(record: &str) -> &str {
+    record
+        .split_once(' ')
+        .map_or(record, |(_, payload)| payload)
 }
 
 pub fn eventually<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
