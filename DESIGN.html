@@ -204,6 +204,7 @@
   <li><strong>Sign what is relayed.</strong> A fact that arrives through other hosts carries its author’s signature. A shared-key code (a MAC) would not do, because whoever can check one can also forge one. A direct connection is authenticated once, when it opens. A host’s role comes from a certificate signed by the root, never from what the host says about itself.</li>
   <li><strong>Expect to replace the cryptography.</strong> Use the strongest post-quantum schemes available, and tag every key and signature with its algorithm from the first commit. Each kind of record fixes its algorithm, so a sender cannot pick a weaker one.</li>
   <li><strong>The protocol core does no I/O.</strong> <code>band-core</code> holds state machines with no sockets, clocks or threads. Each protocol can then be specified, simulated deterministically, and only then connected to the network.</li>
+  <li><strong>Every effect is passed in.</strong> The daemon around the core gets an object for its clock, timers, randomness, disk, network, log and tasks when it starts, and no more after that. The build rejects any other way to reach the world, so a simulator can stand in for all of it.</li>
 </ol>
 </section>
 
@@ -284,7 +285,7 @@
 <section id="sequencing">
 <h2>Implementation Sequencing</h2>
 
-<p>Each step is useful by itself, and the next one builds on it. The decree and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean. Nix also describes bands to test each step with, as regions of hosts with links between them. A simulator runs the daemon’s own code in virtual time, with random faults that a seed repeats exactly. A lab runs real daemons on a real network that it breaks.</p>
+<p>Each step is useful by itself, and the next one builds on it. The decree and the semaphore with expiry each need a specification that a machine can check, in TLA+ or Lean, before they are built. The store has one in Lean. Nix also describes bands to test each step with, as regions of hosts with links between them. A simulator runs the daemon’s own code in virtual time, with random crashes, cuts, power failures and wrong clocks that a seed repeats exactly. A lab runs real daemons on a real network that it breaks.</p>
 
 <ol>
   <li><strong>Roll call:</strong> a host dials every member by key, and every listed member answers. Strangers get no answer. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
