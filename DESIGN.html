@@ -132,8 +132,7 @@
     tr, li, .formula { break-inside: avoid; }
     a, a:visited { text-decoration: none; }
     tbody tr:nth-child(odd) { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    hr.eot { margin-top: 0.9em; }
-    hr.eot::after { font-size: 1.3em; }
+    hr.eot { display: none; }
   }
 </style>
 </head>
@@ -157,7 +156,7 @@
 
 <div class="masthead">
   <h1 class="title">Principles &amp; Design</h1>
-  <p class="post-meta">band · draft of 30 December 2026 · steps 1, 2, 4 and 5 are built</p>
+  <p class="post-meta">band · draft of 31 December 2026 · steps 1, 2, 4 and 5 are built</p>
 </div>
 
 <section id="background">
@@ -271,10 +270,11 @@
 <h4>Identity</h4>
 <p>Each host has three keys:</p>
 <ul>
-  <li><strong>The identity key</strong> says who the host is: the host’s ID is the hash of its public half. It uses SLH-DSA, a post-quantum signature scheme, at the highest security category.</li>
+  <li><strong>The identity key</strong> says who the host is: the host ID is the hash of its public half, and everything else about a host is looked up by that. It uses SLH-DSA, a post-quantum signature scheme, at the highest security category.</li>
   <li><strong>The working key</strong> does the routine signing, because SLH-DSA signatures are slow to make and large, at about 30 KB or more each. It is short-lived, and the identity key certifies it.</li>
-  <li><strong>The Ed25519 key</strong> is the name iroh gives an endpoint. Band uses it to route, not to prove who a host is.</li>
+  <li><strong>The Ed25519 key</strong> is the endpoint ID that iroh dials. Band uses it to route, not to prove who a host is.</li>
 </ul>
+<p>The registry keeps one <strong>key certificate</strong> for each host ID: the identity key, the current working keys (one for each algorithm), the endpoint ID and a timestamp, all signed by the identity key. The newest one wins. A record then names its author’s ID and the hash of the working key that signed it, in place of a 2.6 KB public key, and is about a third smaller. A sync asks for the certificates that a host lacks. Each takes about 32 KB, so hosts save them to disk.</p>
 <p>When a connection opens, the host proves who it is by signing a value unique to that connection (the TLS exporter value) with its working key. This needs no fork of iroh. iroh <a href="https://www.iroh.computer/blog/iroh-1-7-0">plans its own post-quantum identity</a> for version 2.0, which may replace this step.</p>
 <p>Both ends must use SECP384R1MLKEM1024 to exchange keys. It combines a classical scheme with a post-quantum one at the highest security category. Heartbeats cost less than signatures: a host signs the end of a hash chain once, and each heartbeat reveals one more 32-byte link.</p>
 
@@ -291,7 +291,7 @@
 <ol>
   <li><strong>Roll call:</strong> a host dials every member by key, and every listed member answers. Strangers get no answer. For now the members are a plain file, and iroh’s Ed25519 key alone proves who a host is.</li>
   <li><strong>Signed record:</strong> a host can write and verify a statement about itself, signed with ML-DSA-87. The payload of an announcement is bytes that Band never reads; whatever Band acts on gets a record of its own, with fixed fields. A record’s timestamp comes from a hybrid clock: it is the time by the host’s own clock, or just after the host’s last timestamp if that is later. A host restored from a backup can therefore announce at once if its clock is right, and hosts still agree if it is wrong. There is no identity key yet, so for now a host’s ID is the hash of its working key.</li>
-  <li><strong>Admission:</strong> the root certifies members, and only a member’s records count. Until then the members file decides.</li>
+  <li><strong>Admission:</strong> the root certifies members, and only a member’s records count. Hosts get identity keys, and the registry gets their key certificates. Until then the members file decides.</li>
   <li><strong>Sync:</strong> every 30 seconds, each host syncs with another, and with each of them in turn. The two compare the versions they hold for each author, and each sends what the other lacks. News does not wait: a host that learns some syncs with 4 random hosts at once. Only a host’s own record goes to its disk; it relearns the rest. Each sync lists the whole band, so for now a band has at most 1,000 hosts.</li>
   <li><strong>Liveness:</strong> a host that starts signs a session, apart from the record it announces, and then shows a heartbeat at each interval. A host that is quiet for 6 intervals, its own or the observer’s, whichever are longer, is dialed, and is silent if it does not answer. One that stops on purpose reveals the chain’s secret, which says that it has stopped; it stays a member. Steps 1 to 5 yield the live member view.</li>
   <li><strong>Watch:</strong> other programs on the host can follow changes through a local socket API.</li>
@@ -306,18 +306,20 @@
 
 <h4>Open questions</h4>
 <ul>
-  <li><strong>When does a one-off command release its claim?</strong> <code>systemctl reboot</code> returns before the host goes down, so releasing when the command exits would let two hosts reboot at once. Releasing by expiry recovers by itself, but a slow boot lets a second host go down, and a bad update keeps spreading. Releasing once the host is back up is safe, but one that never returns stops the rollout until someone clears its claim. Working answer: release on exit, but for reboots once the host is back up, as <a href="https://coreos.github.io/zincati/development/fleetlock/protocol/">FleetLock</a> does.</li>
+  <li><strong>When does a one-off command release its claim?</strong> <code>systemctl reboot</code> returns before the host goes down, so releasing when the command exits would let two hosts reboot at once. Releasing by expiry recovers by itself, but a slow boot lets a second host go down, and a bad update spreads. Releasing once the host is back is safe, but one that never returns stops the rollout until someone steps in. Working answer: release on exit, but for reboots once the host is back, as <a href="https://coreos.github.io/zincati/development/fleetlock/protocol/">FleetLock</a> does.</li>
   <li><strong>Can everything reach security category 5, the highest?</strong> The key exchange already does, and so does the working key, which uses <a href="https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf">ML-DSA-87</a>. The identity key will. Four gaps remain. Hosts prefer AES-256 for traffic but cannot require it, because iroh 1.7 and rustls 0.23 insist that AES-128 (category 1) is also offered. A <a href="https://github.com/rustls/rustls/pull/3559">proposed rustls change</a> removes that rule. A 32-byte hash resists forgery at that level but not collisions, which need 64 bytes. iroh’s Ed25519 key is not post-quantum, so it must never be the only proof of identity. Any relay must accept the same key exchange.</li>
-  <li><strong>Should announcements use a cheaper signature?</strong> Speed gains little: an Apple M2 Max checks ML-DSA-87 in 44 µs and Ed25519 in 28 µs. Size counts more: 7.3 KB for the smallest announcement, against under 0.2 KB. But each sync lists every member in 146 bytes, so signatures outweigh that only when over 2% of the band has news. Working answer: ML-DSA-87 until announcements are frequent. The identity key will certify one working key per algorithm, so a kind can switch.</li>
+  <li><strong>Should announcements use a cheaper signature?</strong> Speed gains little: an Apple M2 Max checks ML-DSA-87 in 44 µs and Ed25519 in 28 µs. Size counts more: 7.3 KB for the smallest announcement, against under 0.2 KB. But each sync lists every member in 146 bytes, so signatures outweigh that only when over 2% of the band has news. Working answer: ML-DSA-87 until announcements are frequent.</li>
+  <li><strong>What becomes of records whose working key was replaced?</strong> Working answer: the host signs its current ones again, and others drop the old ones. A registry can then lose a record, which its proof rules out today, so this needs a new proof first.</li>
+  <li><strong>Is a host with a new ID still the same host?</strong> The ID changes only with the identity key: if that is lost or stolen, or its algorithm is broken. Working answer: the root’s certificate for the new ID names the one it replaces, which stops being a member. The old key cannot name its own successor, because a thief could do the same. The new ID inherits no claims.</li>
   <li><strong>Should the band keep a common time?</strong> Timestamps order only what one host says, so nothing needs it yet. Working answer: leave clocks to NTP. Syncs could carry clock readings, to warn a host that is far off.</li>
   <li><strong>Should the sync interval change at runtime?</strong> Each host sets its own when it starts. At 30 s, an idle host in a test band of 100 sent 3.8 GB a month, which suggests 28 GB in a band of 1,000. A decree could hold one interval for the whole band, once there are voters.</li>
-  <li><strong>Can a host announce several named things?</strong> Today a new announcement replaces the last, so two programs on one host overwrite each other. Names would fix that, but each adds 72 bytes per host to every sync, and withdrawn ones must be remembered, or old copies bring them back. One record that holds them all is cheaper, but a restored host would then undo newer ones. Working answer: one announcement, until something needs two.</li>
+  <li><strong>Can a host announce several named things?</strong> Today two programs on one host overwrite each other’s announcement. Names would fix that, but each adds 72 bytes per host to every sync, and withdrawn ones must be remembered, or old copies bring them back. One record that holds them all is cheaper, but a restored host would then undo newer ones. Working answer: one announcement, until something needs two.</li>
   <li><strong>Who watches a lease?</strong> A dead host takes minutes to be called silent, and a lease may last 30 s. Working answer: hosts that wait for a lease watch the voters, not the gossip.</li>
-  <li><strong>What may a host do that is cut off?</strong> It finds everyone else silent, so it could start every soft-claimed service itself. If it takes no new soft claims while most of the band looks silent, then the survivors of a real majority failure hold back too.</li>
+  <li><strong>What may a host do that is cut off?</strong> It finds everyone else silent, so it could start every soft-claimed service itself. If it holds back while most of the band looks silent, so do the survivors of a real majority failure.</li>
   <li><strong>Who notices a broken service on a live host?</strong> Heartbeats show only that the daemon runs. Working answer: a separate health check. A restart also shows as a stop and a return, so whoever acts on a stop should first wait a moment.</li>
-  <li><strong>How do rank and fit combine into one wait?</strong> Rank alone spreads work evenly but ignores how full a host is. Fit alone favours the best host, but similar hosts bid at the same moment and crowd onto the same machine. Working answer: fit sets a coarse wait in a few steps, and rank orders the hosts within a step. The cost is a longer wait when the best hosts are down.</li>
-  <li><strong>Is there one voter set, or one for each region?</strong> One set is simpler to run, but a region cut off from the majority can claim nothing, and every claim crosses regions. A set for each region keeps regional claims fast and working, but needs at least three voters in each region to survive the loss of one. Principle 5 assumes regional sets.</li>
-  <li><strong>How is a claim with several holders fenced?</strong> One highest token cannot work, because it rejects holders that joined earlier. Splitting the slot into numbered seats, each with one holder and its own token, would work, but the resource must then track a token for each seat. Until this is settled, such claims rest on expiry alone.</li>
+  <li><strong>How do rank and fit combine into one wait?</strong> Rank ignores how full a host is. Fit does not, but similar hosts then bid at the same moment and crowd onto one machine. Working answer: fit sets a coarse wait in a few steps, and rank orders the hosts within a step. The cost is a longer wait when the best hosts are down.</li>
+  <li><strong>Is there one voter set, or one for each region?</strong> One set is simpler, but every claim crosses regions, and a region that is cut off can claim nothing. Regional sets avoid both, but each needs three voters to survive the loss of one. Principle 5 assumes regional sets.</li>
+  <li><strong>How is a claim with several holders fenced?</strong> One highest token cannot work, because it rejects holders that joined earlier. Numbered seats, each with one holder and its own token, would work, but the resource must then track every seat. Until this is settled, such claims rest on expiry alone.</li>
   <li><strong>Where do the missing steps go?</strong> No step yet covers proving identity with the working key when a connection opens, placement, or the <code>band sem</code> command.</li>
   <li><strong>How does the voter set change, and who proposes a decree?</strong> For now the set is fixed for each root-signed epoch. Any host asks, and a voter makes the compare-and-swap.</li>
   <li><strong>Which protocol passes a decree?</strong> <a href="https://arxiv.org/abs/1802.07000">CASPaxos</a>, which should have the smaller proof, or <a href="https://raft.github.io/raft.pdf">Raft</a>.</li>
