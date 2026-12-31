@@ -204,7 +204,7 @@
   <li><strong>Sign what is relayed.</strong> A fact that arrives through other hosts carries its author’s signature. A shared-key code (a MAC) would not do, because whoever can check one can also forge one. A direct connection is authenticated once, when it opens. A host’s role comes from a certificate signed by the root, never from what the host says about itself.</li>
   <li><strong>Expect to replace the cryptography.</strong> Use the strongest post-quantum schemes available, and tag every key and signature with its algorithm from the first commit. Each kind of record fixes its algorithm, so a sender cannot pick a weaker one.</li>
   <li><strong>The protocol core does no I/O.</strong> <code>band-core</code> holds state machines with no sockets, clocks or threads. Each protocol can then be specified, simulated deterministically, and only then connected to the network.</li>
-  <li><strong>Every effect is passed in.</strong> The daemon around the core gets an object for its clock, timers, randomness, disk, network, log and tasks when it starts, and no more after that. The build rejects any other way to reach the world, so a simulator can stand in for all of it.</li>
+  <li><strong>Every effect is passed in.</strong> The daemon around the core gets an object for its clock, timers, randomness, disk, network, log and tasks when it starts, and no more after that. The core is built without the standard library, so it has no other way to reach the world. For the daemon, the build rejects every way that Rust’s standard library and Tokio offer, though a new library could bring another. A simulator can thus stand in for all of it.</li>
 </ol>
 </section>
 
